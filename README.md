@@ -246,4 +246,4 @@ Write a command as a program and its arguments. exvex starts it directly, so pip
 
 ## Links
 
-[Website](https://exvex.js.org) · [Report a bug](https://github.com/kiron0/exvex/issues) · [Contribute](https://github.com/kiron0/exvex/blob/main/CONTRIBUTING.md) · [MIT license](LICENSE)
+[Website](https://exvex.js.org) · [Changelog](https://github.com/kiron0/exvex/blob/main/CHANGELOG.md) · [Report a bug](https://github.com/kiron0/exvex/issues) · [Contribute](https://github.com/kiron0/exvex/blob/main/CONTRIBUTING.md) · [MIT license](LICENSE)

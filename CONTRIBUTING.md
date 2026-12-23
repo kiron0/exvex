@@ -41,4 +41,4 @@ The README and [the website](https://github.com/kiron0/exvex-docs) describe the 
 
 ## Release
 
-Change the version in `package.json` and push to `main`. When CI passes, the release workflow creates the tag and the GitHub release. Publish to npm with `npm publish`, which builds and checks the version first.
+Change the version in `package.json`, add a section with the same number to `CHANGELOG.md`, and push to `main`. When CI passes, the release workflow creates the tag and the GitHub release, with that section as its notes. Publish to npm with `npm publish`, which builds and checks the version first.
