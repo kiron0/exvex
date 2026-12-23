@@ -1,4 +1,6 @@
 import type { SupportedLanguage } from "../interface";
+import { ResponseError, withRetries } from "./network";
+import { findOnPath } from "./resolve";
 import type { ToolchainId, ToolCommand, ToolName } from "./types";
 
 export interface Release {
@@ -34,26 +36,28 @@ function pick(names: Partial<Record<string, string>>, label: string) {
 }
 
 async function request(url: string) {
-  let response: Response;
+  const { host } = new URL(url);
 
   try {
-    response = await fetch(url, {
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    return await withRetries(async () => {
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+
+      if (!response.ok) {
+        throw new ResponseError(response.status);
+      }
+
+      return response;
     });
   } catch (error) {
     throw new Error(
-      `Could not reach ${new URL(url).host}. Check your internet connection and try again.`,
+      error instanceof ResponseError
+        ? `${host} answered with status ${error.status}. Try again later.`
+        : `Could not reach ${host}. Check your internet connection and try again.`,
       { cause: error },
     );
   }
-
-  if (!response.ok) {
-    throw new Error(
-      `${new URL(url).host} answered with status ${response.status}. Try again later.`,
-    );
-  }
-
-  return response;
 }
 
 async function requestJson<Result>(url: string) {
@@ -70,11 +74,46 @@ function readSha256(text: string, label: string) {
   return sha256.toLowerCase();
 }
 
+async function findZigWheel(): Promise<Release> {
+  const target = pick(
+    { "linux-arm64": "_aarch64.whl", "linux-x64": "_x86_64.whl" },
+    "Zig",
+  );
+  const { info, urls } = await requestJson<{
+    info: { version: string };
+    urls: {
+      filename: string;
+      url: string;
+      size: number;
+      digests: { sha256: string };
+    }[];
+  }>("https://pypi.org/pypi/ziglang/json");
+  const file = urls.find(
+    ({ filename }) =>
+      filename.includes("manylinux") && filename.endsWith(target),
+  );
+
+  if (!file) {
+    throw new Error("No Zig download was found for this computer.");
+  }
+
+  return {
+    version: info.version,
+    url: file.url,
+    sha256: file.digests.sha256,
+    size: file.size,
+  };
+}
+
 const zig: Toolchain = {
   id: "zig",
   label: "C and C++ (Zig's Clang compiler)",
   publisher: "ziglang.org",
   findRelease: async () => {
+    if (process.platform === "linux" && !(await findOnPath("xz"))) {
+      return await findZigWheel();
+    }
+
     const target = pick(
       {
         "darwin-arm64": "aarch64-macos",

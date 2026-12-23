@@ -2,11 +2,12 @@ import { chmod, mkdir, readdir, readFile, rm, writeFile } from "fs/promises";
 import { homedir } from "os";
 import { basename, delimiter, dirname, join, resolve } from "path";
 import { runProcess } from "../lib/process";
-import { getShimsDirectory } from "./home";
+import { getRustLinkerPath, getShimsDirectory } from "./home";
 import { findInstalledTool } from "./resolve";
 import type { ToolCommand, ToolName } from "./types";
 
 const PROFILE_MARKER = "# added by exvex";
+const UNSUPPORTED_LINKER_ARGS = ["-Wl,--fix-cortex-a53-843419"];
 const POWERSHELL_TIMEOUT_MS = 30000;
 const SHIMMED_TOOLS: ToolName[] = [
   "gcc",
@@ -31,7 +32,10 @@ function quoteForShell(value: string) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
-function renderShim({ command, env = {}, pathPrepend }: ToolCommand) {
+function renderShim(
+  { command, env = {}, pathPrepend }: ToolCommand,
+  droppedArgs: string[] = [],
+) {
   if (isWindows) {
     return [
       "@echo off",
@@ -51,15 +55,41 @@ function renderShim({ command, env = {}, pathPrepend }: ToolCommand) {
     ...(pathPrepend
       ? [`export PATH=${quoteForShell(pathPrepend)}:"$PATH"`]
       : []),
+    ...(droppedArgs.length > 0
+      ? [
+          "for arg do",
+          "  shift",
+          '  case "$arg" in',
+          `    ${droppedArgs.join("|")}) ;;`,
+          '    *) set -- "$@" "$arg" ;;',
+          "  esac",
+          "done",
+        ]
+      : []),
     `exec ${command.map(quoteForShell).join(" ")} "$@"`,
     "",
   ].join("\n");
+}
+
+async function writeRustLinker() {
+  const path = getRustLinkerPath();
+  const compiler = isWindows ? null : await findInstalledTool("gcc");
+
+  if (!compiler) {
+    await rm(path, { force: true });
+    return;
+  }
+
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, renderShim(compiler, UNSUPPORTED_LINKER_ARGS));
+  await chmod(path, 0o755);
 }
 
 export async function writeShims() {
   const directory = getShimsDirectory();
   const written = new Set<string>();
   await mkdir(directory, { recursive: true });
+  await writeRustLinker();
 
   for (const tool of SHIMMED_TOOLS) {
     const command = await findInstalledTool(tool);

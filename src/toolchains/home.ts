@@ -10,6 +10,10 @@ export function getToolchainsDirectory() {
   return join(getExvexHome(), "toolchains");
 }
 
+export function getRustLinkerPath() {
+  return join(getExvexHome(), "linker", "cc");
+}
+
 export function getShimsDirectory() {
   return join(getExvexHome(), "bin");
 }

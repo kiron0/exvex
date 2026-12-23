@@ -146,7 +146,7 @@ async function extractTar(archivePath: string, directory: string) {
 export async function extractArchive(archivePath: string, directory: string) {
   await mkdir(directory, { recursive: true });
 
-  if (archivePath.endsWith(".zip")) {
+  if (/\.(?:zip|whl)$/.test(archivePath)) {
     await extractZip(archivePath, directory);
     return;
   }

@@ -1,5 +1,6 @@
 import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
-import { request } from "http";
+import { once } from "events";
+import { createServer, request } from "http";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -33,14 +34,22 @@ async function createDirectory() {
   return directory;
 }
 
-function send(body: string, headers: Record<string, string> = {}) {
+function send(
+  body: string,
+  headers: Record<string, string> = {},
+  host = "127.0.0.1",
+) {
   return new Promise<number | undefined>((resolve, reject) => {
     const call = request(
       {
-        host: "localhost",
+        host,
         port: PORT,
         method: "POST",
-        headers: { "content-type": "application/json", ...headers },
+        headers: {
+          host: `localhost:${PORT}`,
+          "content-type": "application/json",
+          ...headers,
+        },
       },
       (response) => {
         response.resume();
@@ -93,6 +102,29 @@ describe("problems from the browser", () => {
     expect(await send(body, { origin: "chrome-extension://abc" })).toBe(200);
     expect(await done).toBe(1);
     expect(received[0]?.name).toBe("A. Sum");
+  });
+
+  it("skips a port that another tool uses", async () => {
+    const other = createServer().listen(PORT + 1, "127.0.0.1");
+    await once(other, "listening");
+    const controller = new AbortController();
+    let openPort = 0;
+
+    try {
+      await receiveProblems({
+        ports: [PORT + 1, PORT + 2],
+        abortSignal: controller.signal,
+        onReady: (port) => {
+          openPort = port;
+          setImmediate(() => controller.abort());
+        },
+        onProblem: async () => undefined,
+      });
+    } finally {
+      other.close();
+    }
+
+    expect(openPort).toBe(PORT + 2);
   });
 
   it("saves the samples and the time limit", async () => {

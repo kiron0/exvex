@@ -132,6 +132,25 @@ describe("downloads", () => {
     expect(await removeToolchain("kotlin")).toBe(false);
   });
 
+  it("tries again when the connection fails", async () => {
+    serveKotlin(createZip({ "kotlinc/lib/kotlin-compiler.jar": "jar" }));
+    const answer = fetch;
+    let failures = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (target: string) => {
+        if (target.endsWith(".zip") && failures < 2) {
+          failures += 1;
+          throw new TypeError("fetch failed");
+        }
+        return await answer(target);
+      }),
+    );
+
+    expect((await installToolchain("kotlin")).version).toBe("9.8.7");
+    expect(failures).toBe(2);
+  }, 15000);
+
   it("refuses a download that does not match its checksum", async () => {
     serveKotlin(createZip({ "kotlinc/a": "a" }), "0".repeat(64));
 
@@ -217,6 +236,31 @@ describe("PATH", () => {
     expect(await writeShims()).toEqual([]);
     expect(await readdir(join(home, "exvex/bin"))).toEqual([]);
     expect(await findInstalledTool("go")).toBeNull();
+  });
+
+  posixIt("links Rust without the option Clang rejects", async () => {
+    const root = join(home, "exvex/toolchains/zig");
+    await mkdir(root, { recursive: true });
+    await writeFile(join(root, "zig"), '#!/bin/sh\nprintf "%s|" "$@"\n', {
+      mode: 0o755,
+    });
+    await writeFile(
+      join(root, "exvex.json"),
+      JSON.stringify({
+        id: "zig",
+        version: "1.0.0",
+        tools: { gcc: { command: ["{root}/zig", "cc"] } },
+      }),
+    );
+    await writeShims();
+
+    expect(
+      execFileSync(
+        join(home, "exvex/linker/cc"),
+        ["-Wl,--fix-cortex-a53-843419", "a b.o", "-o", "out"],
+        { encoding: "utf8" },
+      ),
+    ).toBe("cc|a b.o|-o|out|");
   });
 
   posixIt.each([

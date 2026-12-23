@@ -23,6 +23,7 @@ import {
   type Release,
 } from "./catalog";
 import { getToolchainsDirectory } from "./home";
+import { ResponseError, withRetries } from "./network";
 import {
   findInstalledTool,
   findOnPath,
@@ -48,8 +49,8 @@ export interface InstallProgress {
 
 type OnProgress = (progress: InstallProgress) => void;
 
-async function download(
-  { url, sha256, size }: Release,
+async function downloadOnce(
+  { url, size }: Release,
   path: string,
   onBytes: (received: number, total?: number) => void,
 ) {
@@ -69,7 +70,7 @@ async function download(
     const response = await fetch(url, { signal: controller.signal });
 
     if (!response.ok || !response.body) {
-      throw new Error(`status ${response.status}`);
+      throw new ResponseError(response.status);
     }
 
     if (new URL(response.url).protocol !== "https:") {
@@ -86,19 +87,42 @@ async function download(
       received += chunk.byteLength;
       onBytes(received, total);
     }
+
+    return hash.digest("hex");
   } catch (error) {
-    const reason = controller.signal.aborted
-      ? "the download stopped responding"
-      : (error as Error).message;
-    throw new Error(`Could not download ${url}: ${reason}.`, { cause: error });
+    if (controller.signal.aborted) {
+      throw new Error("the download stopped responding", { cause: error });
+    }
+
+    throw error instanceof TypeError
+      ? new Error("the connection failed", { cause: error })
+      : error;
   } finally {
     clearTimeout(stallTimer);
     await file.close();
   }
+}
 
-  if (hash.digest("hex") !== sha256) {
+async function download(
+  release: Release,
+  path: string,
+  onBytes: (received: number, total?: number) => void,
+) {
+  const { host } = new URL(release.url);
+  let sha256: string;
+
+  try {
+    sha256 = await withRetries(() => downloadOnce(release, path, onBytes));
+  } catch (error) {
     throw new Error(
-      `The download from ${new URL(url).host} does not match its published checksum, so it was deleted. Try again.`,
+      `Could not download from ${host}: ${(error as Error).message}. Check your internet connection and try again.`,
+      { cause: error },
+    );
+  }
+
+  if (sha256 !== release.sha256) {
+    throw new Error(
+      `The download from ${host} does not match its published checksum, so it was deleted. Try again.`,
     );
   }
 }

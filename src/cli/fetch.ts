@@ -1,5 +1,10 @@
 import { mkdir, stat, writeFile } from "fs/promises";
-import { createServer, type IncomingMessage, type Server } from "http";
+import {
+  createServer,
+  type IncomingMessage,
+  type RequestListener,
+  type Server,
+} from "http";
 import { join } from "path";
 import type { SupportedLanguage } from "../interface";
 import { CONFIG_FILENAME, DEFAULT_TIMEOUT_MS } from "../utils";
@@ -9,6 +14,12 @@ export const COMPANION_PORTS = [10045, 10043, 10042, 6174, 4244, 1327, 27121];
 const MAX_PROBLEM_BYTES = 32 * 1024 * 1024;
 const MAX_FOLDER_LENGTH = 60;
 const MAX_TIME_LIMIT_MS = 10 * 60 * 1000;
+const LOCAL_ADDRESSES = ["127.0.0.1", "::1"];
+const UNAVAILABLE_ADDRESS_CODES = new Set([
+  "EADDRNOTAVAIL",
+  "EAFNOSUPPORT",
+  "EINVAL",
+]);
 const SEPARATOR_LINE = /^\s*---\s*$/m;
 
 export interface Problem {
@@ -164,15 +175,38 @@ async function readBody(request: IncomingMessage) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function listen(server: Server, port: number, host: string) {
-  return await new Promise<boolean>((resolvePromise) => {
-    const fail = () => resolvePromise(false);
+async function listenOn(server: Server, port: number, host: string) {
+  return await new Promise<string | null>((resolvePromise) => {
+    const fail = ({ code = "" }: NodeJS.ErrnoException) => resolvePromise(code);
     server.once("error", fail);
     server.listen(port, host, () => {
       server.off("error", fail);
-      resolvePromise(true);
+      resolvePromise(null);
     });
   });
+}
+
+async function listen(handle: RequestListener, port: number) {
+  const servers: Server[] = [];
+  let isBusy = false;
+
+  for (const host of LOCAL_ADDRESSES) {
+    const server = createServer(handle);
+    const errorCode = await listenOn(server, port, host);
+
+    if (errorCode === null) {
+      servers.push(server);
+    } else if (!UNAVAILABLE_ADDRESS_CODES.has(errorCode)) {
+      isBusy = true;
+    }
+  }
+
+  if (isBusy || servers.length === 0) {
+    servers.forEach((server) => server.close());
+    return null;
+  }
+
+  return servers;
 }
 
 export async function receiveProblems({
@@ -196,7 +230,7 @@ export async function receiveProblems({
   let received = 0;
   let queue = Promise.resolve();
 
-  const server = createServer((request, response) => {
+  const handle: RequestListener = (request, response) => {
     const answer = (status: number) => {
       response.writeHead(status, { connection: "close" }).end();
     };
@@ -230,11 +264,14 @@ export async function receiveProblems({
           .catch(fail);
       })
       .catch(() => answer(400));
-  });
+  };
 
+  let servers: Server[] | null = null;
   let port: number | undefined;
   for (const candidate of ports) {
-    if (await listen(server, candidate, "localhost")) {
+    servers = await listen(handle, candidate);
+
+    if (servers) {
       port = candidate;
       break;
     }
@@ -252,8 +289,10 @@ export async function receiveProblems({
   try {
     await finished;
   } finally {
-    server.close();
-    server.closeAllConnections();
+    servers?.forEach((server) => {
+      server.close();
+      server.closeAllConnections();
+    });
   }
 
   return received;

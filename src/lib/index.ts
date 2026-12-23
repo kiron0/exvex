@@ -41,7 +41,7 @@ import {
   MissingToolError,
   resolveTool,
 } from "../toolchains/resolve";
-import { getShimsDirectory } from "../toolchains/home";
+import { getRustLinkerPath } from "../toolchains/home";
 import type { ToolCommand } from "../toolchains/types";
 import { getCppSupport, isPrecompiledHeaderProblem } from "./cpp";
 import { parseRecipe, type Recipe } from "./recipe";
@@ -932,7 +932,7 @@ async function getRustLinkerArgs(compileFlags: string[]) {
     return [];
   }
 
-  const linker = join(getShimsDirectory(), "gcc");
+  const linker = getRustLinkerPath();
 
   if (!(await isFile(linker))) {
     throw new MissingToolError("rust", "cc");
