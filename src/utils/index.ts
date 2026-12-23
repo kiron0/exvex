@@ -9,7 +9,7 @@ export const CONFIG_FILENAME = "exvex.config.json";
 export const DEFAULT_TIMEOUT_MS = 2000;
 export const DEFAULT_STRESS_ITERATIONS = 100;
 
-export const DEFAULT_CONFIG: ResolvedExvexConfig = {
+const DEFAULT_CONFIG: ResolvedExvexConfig = {
   c: "gcc -O2 -std=c11",
   cpp: "g++ -O2 -std=c++17",
   python: process.platform === "win32" ? "python" : "python3",
@@ -31,7 +31,7 @@ export const DEFAULT_CONFIG: ResolvedExvexConfig = {
   stressArtifactMode: "overwrite",
 };
 
-export const LANGUAGE_EXTENSIONS: Record<string, SupportedLanguage> = {
+const LANGUAGE_EXTENSIONS: Record<string, SupportedLanguage> = {
   ".c": "c",
   ".cpp": "cpp",
   ".py": "python",

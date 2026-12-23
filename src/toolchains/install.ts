@@ -36,7 +36,7 @@ const STALLED_DOWNLOAD_MS = 60000;
 const WARM_UP_TIMEOUT_MS = 180000;
 const CPP_WARM_UP = "#include <iostream>\nint main() { std::cout << 1; }\n";
 
-export type InstallStep = "find" | "download" | "unpack" | "prepare";
+type InstallStep = "find" | "download" | "unpack" | "prepare";
 
 export interface InstallProgress {
   label: string;

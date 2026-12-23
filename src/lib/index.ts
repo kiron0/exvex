@@ -1559,7 +1559,7 @@ export async function runFile(request: RunRequest): Promise<RunResult> {
   }
 }
 
-export async function discoverJudgeCases({
+async function discoverJudgeCases({
   cwd,
   inputDir,
   outputDir,

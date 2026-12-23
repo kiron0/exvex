@@ -241,7 +241,7 @@ export interface SetupResult {
   path?: PathResult;
 }
 
-export async function installLanguages(
+async function installLanguages(
   request: SetupRequest,
   context: SetupContext,
 ): Promise<SetupResult | null> {
