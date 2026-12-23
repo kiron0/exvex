@@ -112,6 +112,10 @@ jobs:
         if: steps.version_guard.outputs.changed == 'true' && steps.check_release.outputs.exists == 'false'
         run: bunx prettier --check "**/*.{ts,json,md}"
 
+      - name: Changelog check
+        if: steps.version_guard.outputs.changed == 'true' && steps.check_release.outputs.exists == 'false'
+        run: bun run check:changelog
+
       - name: Unit tests
         if: steps.version_guard.outputs.changed == 'true' && steps.check_release.outputs.exists == 'false'
         run: bun run test
@@ -152,9 +156,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
+          bunx jiti scripts/check-changelog.ts --print > "$RUNNER_TEMP/notes.md"
+
           gh release create "${{ steps.meta.outputs.tag }}" \
             --repo "${{ github.repository }}" \
             --target "${{ github.event.workflow_run.head_sha || github.sha }}" \
             --verify-tag \
             --title "${{ steps.meta.outputs.title }}" \
-            --notes ""
+            --notes-file "$RUNNER_TEMP/notes.md"

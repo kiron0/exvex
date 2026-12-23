@@ -73,11 +73,13 @@ export interface RunResult {
   language: SupportedLanguage;
   command: string[];
   exitCode: number | null;
+  signal?: NodeJS.Signals;
   stdout: string;
   stderr: string;
   durationMs: number;
   timeoutMs: number;
   timedOut: boolean;
+  outputLimitExceeded?: boolean;
   artifactPath?: string;
 }
 
@@ -109,9 +111,12 @@ export interface JudgeSummary {
 export interface StressRequest {
   solutionFile: string;
   bruteFile: string;
-  generatorFile: string;
+  generatorFile?: string;
+  recipe?: string;
+  findSmallest?: boolean;
   cwd?: string;
   iterations?: number;
+  jobs?: number;
   timeoutMs?: number;
   useCache?: boolean;
 }
@@ -127,6 +132,8 @@ export interface StressSummary {
     | "brute-error"
     | "timeout";
   failingIteration?: number;
+  failingInput?: string;
+  comparedFailures?: number;
   message?: string;
   artifactDir?: string;
   artifactMetadataPath?: string;

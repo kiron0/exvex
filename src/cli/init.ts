@@ -4,6 +4,7 @@ import type { SupportedLanguage } from "../interface";
 import {
   formatRunCommand,
   formatStressCommand,
+  formatTestArgs,
   formatTestCommand,
 } from "./commands";
 
@@ -74,7 +75,7 @@ interface PlannedWorkspace {
   nextCommand: string;
 }
 
-function getDefaultEntryFile(language: InitLanguage) {
+export function getDefaultEntryFile(language: InitLanguage) {
   if (language === "java" || language === "kotlin") {
     return `Main${LANGUAGE_EXTENSION[language]}`;
   }
@@ -427,8 +428,14 @@ function makeFile(
   return { path, content, ...options };
 }
 
-function renderTestLauncher(command: string) {
-  return ["#!/bin/sh", `exec ${command} "$@"`, ""].join("\n");
+function renderTestLauncher(testArgs: string) {
+  return [
+    "#!/bin/sh",
+    'cd "$(dirname "$0")" || exit 1',
+    `if command -v exvex >/dev/null 2>&1; then exec exvex ${testArgs} "$@"; fi`,
+    `exec npx exvex@latest ${testArgs} "$@"`,
+    "",
+  ].join("\n");
 }
 
 function buildSingleWorkspace(
@@ -536,9 +543,11 @@ function buildSingleWorkspace(
     );
 
     files.push(
-      makeFile(prefix("test"), renderTestLauncher(testCommand), {
-        executable: true,
-      }),
+      makeFile(
+        prefix("test"),
+        renderTestLauncher(formatTestArgs(entryFile, inputDir, outputDir)),
+        { executable: true },
+      ),
     );
 
     return {

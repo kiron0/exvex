@@ -1,284 +1,249 @@
-# exvex
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kiron0/exvex/main/assets/word-dark.svg">
+  <img src="https://raw.githubusercontent.com/kiron0/exvex/main/assets/word.svg" alt="exvex" height="56">
+</picture>
+
+Find the test that breaks your code. Run, judge and stress-test contest solutions from the terminal, next to any editor.
+
+[Website](https://exvex.js.org) · [Quick start](#quick-start) · [Commands](#commands) · [Describe your input](#describe-your-input) · [Settings](#settings)
 
 [![npm version](https://img.shields.io/npm/v/exvex.svg?style=flat-square)](https://www.npmjs.com/package/exvex)
-[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
+[![MIT license](https://img.shields.io/badge/license-MIT-10b981.svg?style=flat-square)](LICENSE)
 
-**exvex is a CLI for running, judging, and stress-testing competitive programming solutions locally.**
+</div>
 
-It gives you one local workflow for the repetitive parts of problem solving: run a solution from source, check it against sample cases, and compare it against a brute-force implementation when you need stress testing.
+## Find the case you missed
 
-**exvex** is built for competitive programmers who switch between languages and want faster feedback than a pile of ad hoc shell commands, compiler invocations, and one-off scripts.
+The samples pass, but the judge says no. Give exvex a slow solution you trust and describe the input in one line. It compares the two until they disagree, then looks for a shorter input that still fails.
 
-## Features
+<img src="https://raw.githubusercontent.com/kiron0/exvex/main/assets/stress.png" alt="exvex stress finds a wrong answer and shows a failing input with two numbers" width="800">
 
-- Run supported source files with one command
-- Use one CLI for run, sample judging, and stress testing
-- Detect languages from file extensions, shebangs, and common source patterns
-- Cache compiled C, C++, Java, Go, Rust, and Kotlin artifacts
-- Judge `input/*.txt` against `output/*.txt`
-- Judge multi-case `input.txt` against `output.txt` with `---` separators
-- Stress test a solution against a brute-force implementation
-- Scaffold ready-to-use workspaces with `npx exvex init`
-- Customize compiler commands and defaults with `exvex.config.json`
-- Emit structured `--json` output for editor and CI integrations
-- Prompt interactively when launched in a TTY without arguments, including optional `--json`
+## See it on every save
 
-## Quick Start
+Leave `npx exvex watch` open next to your editor. Every save runs all samples again and shows which ones pass, and exactly where a wrong answer differs.
 
-```bash
-npx exvex --help
-```
+<img src="https://raw.githubusercontent.com/kiron0/exvex/main/assets/test.png" alt="exvex test: two samples pass, and the second fails because 11 was expected and 4 was printed" width="800">
 
-Run any command the same way:
+## Start without setting anything up
 
-```bash
-npx exvex test
-```
+`npx exvex fetch` waits for the [Competitive Companion](https://github.com/jmerle/competitive-companion#readme) button in your browser. One click saves a problem or a whole contest, with a starter file, the samples and the time limit.
 
-Node.js 18 or newer is required.
+No compiler yet? exvex offers to install it, checks the download and adds it to your PATH. No admin rights needed.
 
-## Usage
+## And the rest
 
-### Run a file
+| Feature                  | Details                                                                                 |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| **Ten languages**        | C, C++, Python, Java, JavaScript, Go, Rust, Kotlin, PHP and Ruby                        |
+| **Quick C++ builds**     | Prepares `<bits/stdc++.h>` once when your compiler is Clang, and makes it work on a Mac |
+| **Parallel tests**       | Runs several samples or stress rounds at once                                           |
+| **Fast reruns**          | Compiles again only when your code or a file it includes changes                        |
+| **Time limits**          | Stops an endless loop after 2 seconds, or the limit you choose                          |
+| **Clear crashes**        | Says `segmentation fault (SIGSEGV)` instead of a bare exit code                         |
+| **Ready folders**        | `init` creates starter files, contest folders and VS Code tasks                         |
+| **Guided mode**          | Run `npx exvex` alone and answer the questions                                          |
+| **Editor and CI output** | Add `--json` to a run, test, stress, init, setup or doctor command                      |
 
-```bash
-npx exvex main.cpp
-npx exvex script.py --input=sample.txt
-npx exvex script.py --input sample.txt
-npx exvex solution.java --timeout=3000
-npx exvex solution.java --timeout 3000
-```
+It works well next to extensions such as Competitive Programming Helper. One click in the browser sends the problem to both, so you can stress-test here and submit there.
 
-When you run `npx exvex` with no arguments in an interactive terminal, it prompts for mode, required files, timeout, cache choice, and optional JSON output.
+Your code and samples stay on your computer. exvex only goes online to install a language you agreed to.
 
-### Initialize a workspace
+## Quick start
+
+You need Node.js 20.12 or newer.
 
 ```bash
-npx exvex init
-npx exvex init cpp
-npx exvex init python --preset=run
-npx exvex init python --run
-npx exvex init cpp --stress
-npx exvex init cpp --test --yes
-npx exvex init java --preset=stress --force
-npx exvex init cpp --json
-npx exvex init cpp a
-npx exvex init contest/round-1/a
-npx exvex init cpp --contest --vscode --gitignore
-npx exvex init cpp --input-dir=samples/in --output-dir=samples/out
-
-# After test init, run sample judge fast
-./test
+npx exvex init cpp --yes
 ```
 
-`npx exvex init` scaffolds starter files so users do not need to hand-create `main.*`, sample files, stress-test files, or a local test launcher.
-
-- Default preset is `test`
-- Bare `npx exvex init` in an interactive terminal opens a wizard
-- `test` preset creates `main.*`, `input.txt`, `output.txt`, and executable `./test` by default
-- `stress` preset creates `solution.*`, `brute.*`, and `gen.*`
-- `--run`, `--test`, and `--stress` are shortcuts for `--preset=...`
-- `--yes` accepts init defaults without prompting
-- `--json` prints machine-readable scaffold summary for editor/extensions
-- optional trailing init path chooses target directory; default is current directory
-- `--contest` creates `a/`, `b/`, and `c/` problem folders
-- `--vscode` generates `.vscode/tasks.json` using normalized scaffold paths; contest tasks run from `a/` via VS Code `cwd`
-- `--gitignore` appends `.exvex/` to `.gitignore`
-- `--input-dir` and `--output-dir` customize sample file or folder names during init test preset
-- init file and directory names must stay relative to current directory
-- stress init file names must be distinct from each other
-- `--force` overwrites existing scaffold files
-
-### Judge sample cases
+This creates `main.cpp`, `input.txt`, `output.txt` and a small `./test` script. Write your solution, paste a sample into the two text files, then check it on every save:
 
 ```bash
-npx exvex test
-npx exvex test main.cpp
-npx exvex test --input-dir=samples/in --output-dir=samples/out
-npx exvex test --input-dir samples/in --output-dir samples/out
-npx exvex test --input-dir=input.txt --output-dir=output.txt
+npx exvex watch
 ```
 
-`npx exvex test` auto-detects an entry file in the current directory by preferring a single `main.*` file and otherwise requiring exactly one supported source file.
+If you use exvex every day, install it. Commands then start about a quarter of a second sooner, because `npx` has nothing to look up:
 
-Judge mode supports two sample layouts:
+```bash
+npm install -g exvex
+exvex test
+```
 
-- Directory mode: `input/1.txt` pairs with `output/1.txt`; each paired file can also contain multiple cases separated by a line containing only `---`
-- Single-file mode: `input.txt` pairs with `output.txt`, with each case separated by a line containing only `---`
+## Commands
 
-Single-file mode is auto-detected when default `input/` and `output/` directories do not exist and `input.txt` plus `output.txt` do exist. If both layouts exist, directory mode wins by default. Explicit `--input-dir` and `--output-dir` paths always win, including file paths.
+| Command                                                                   | What it does                                 |
+| ------------------------------------------------------------------------- | -------------------------------------------- |
+| `npx exvex main.cpp`                                                      | Run a file                                   |
+| `npx exvex test`                                                          | Judge the main file here against its samples |
+| `npx exvex watch`                                                         | Judge it again on every save                 |
+| `npx exvex stress solution.cpp brute.cpp --gen "n=1..8; list(n, 1..100)"` | Compare a solution with a brute force        |
+| `npx exvex stress solution.cpp brute.cpp gen.cpp`                         | The same, with your own generator program    |
+| `npx exvex fetch python`                                                  | Save problems from your browser              |
+| `npx exvex init`                                                          | Set up a folder, with questions              |
+| `npx exvex doctor`                                                        | See which languages are ready                |
+| `npx exvex setup go rust`                                                 | Install languages                            |
 
-Example single-file layout:
+### Options
 
-```txt
-input.txt
-3
-1 10
-2
----
+| Option                                        | Works with                             | What it does                                                       |
+| --------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------ |
+| `--input <file>`                              | run                                    | Read the input from a file                                         |
+| `--timeout <ms>`                              | run, test, watch, stress               | Time limit, `2000` by default. `0` turns it off                    |
+| `--no-cache`                                  | run, test, stress                      | Build again instead of using the cached program                    |
+| `--install`                                   | run, test, stress                      | Install a missing language without asking                          |
+| `--jobs <n>`                                  | test, watch, stress                    | How many programs run at once, half of your CPU cores by default   |
+| `--iterations <n>`                            | stress                                 | How many inputs to try, `100` by default                           |
+| `--gen <recipe>`                              | stress                                 | Describe the input, or name a `.gen` file                          |
+| `--smallest`                                  | stress                                 | Keep looking for a shorter failing input. Always on with a recipe  |
+| `--input-dir <path>`                          | test, init                             | File or folder with the sample inputs                              |
+| `--output-dir <path>`                         | test, init                             | File or folder with the expected outputs                           |
+| `--json`                                      | run, test, stress, init, setup, doctor | Print the result as JSON, errors included                          |
+| `--watch`                                     | fetch                                  | Start testing the problem as soon as it arrives                    |
+| `--port <n>`                                  | fetch                                  | Listen on another port. Add the same port in the browser extension |
+| `--all`                                       | setup                                  | Install every missing language                                     |
+| `--no-path`                                   | setup                                  | Leave your PATH alone. exvex still finds what it installed         |
+| `--remove`                                    | setup                                  | Remove languages that exvex installed                              |
+| `--yes`                                       | init, setup                            | Go ahead without questions                                         |
+| `--run`, `--test`, `--stress`                 | init                                   | What to set up, `test` by default. `--preset <name>` does the same |
+| `--entry <file>`                              | init                                   | Name of the solution file                                          |
+| `--solution`, `--brute`, `--generator <file>` | init --stress                          | Names of the three files. Give all three or none                   |
+| `--contest`                                   | init                                   | Create the problem folders `a`, `b` and `c`                        |
+| `--vscode`                                    | init                                   | Create `.vscode/tasks.json`                                        |
+| `--gitignore`                                 | init                                   | Add `.exvex/` to `.gitignore`                                      |
+| `--force`                                     | init                                   | Replace files that already exist                                   |
+| `--version`, `-v`                             | alone                                  | Print the version                                                  |
+| `--help`, `-h`                                | alone                                  | List every command and option                                      |
+
+`--timeout 5000` and `--timeout=5000` mean the same. If a file name starts with a dash, put `--` before it: `npx exvex test -- -main.py`.
+
+## Describe your input
+
+Write what a valid input looks like, line by line. Put `;` between lines, or save them in a `.gen` file:
+
+```text
+n=2..8 m=0..n*(n-1)/2
+graph(n, m, 1..9)
+```
+
+| Write                              | You get                                                                       |
+| ---------------------------------- | ----------------------------------------------------------------------------- |
+| `n=1..8`                           | A random number, kept as `n`                                                  |
+| `n`, `2*n-1`, `min(n, 5)`, `10^9`  | A number worked out from earlier ones                                         |
+| `list(n, 1..100)`                  | `n` random numbers. `sorted` puts them in order, `distinct` never repeats one |
+| `perm(n)`                          | The numbers 1 to `n`, mixed                                                   |
+| `string(n, a-z)`                   | `n` random characters                                                         |
+| `grid(r, c, .#)`                   | `r` lines of `c` random characters                                            |
+| `tree(n)`, `tree(n, 1..9)`         | The edges of a random tree, with weights if you add a range                   |
+| `graph(n, m)`, `graph(n, m, 1..9)` | `m` different edges between `n` nodes                                         |
+| `intervals(n, 1..9)`               | `n` pairs with the smaller number first                                       |
+| `repeat t` … `end`                 | The lines in between, `t` times, with new values each time                    |
+
+exvex starts with small values and grows them, so the first failure is usually a short one.
+
+## Languages
+
+exvex uses the compiler you already have. If there is none, it asks before it installs one:
+
+| Language         | Installed from                                  |
+| ---------------- | ----------------------------------------------- |
+| C, C++           | Zig, which includes the Clang compiler          |
+| Python           | Astral's python-build-standalone                |
+| Java             | Eclipse Temurin                                 |
+| Go, Rust, Kotlin | Their official releases                         |
+| PHP, Ruby        | Homebrew, winget, or your Linux package manager |
+
+Everything except PHP and Ruby goes into `.exvex` in your home folder, after its published checksum matches. Set `EXVEX_HOME` to use another place. `npx exvex setup go --remove` takes a language away again.
+
+## Samples
+
+Keep all cases in two files, or give each case its own file:
+
+```text
+problem/                 problem/
+├── main.cpp             ├── main.cpp
+├── input.txt            ├── input/
+└── output.txt           │   ├── 1.txt
+                         │   └── 2.txt
+                         └── output/
+                             ├── 1.txt
+                             └── 2.txt
+```
+
+Any of these files can hold several cases. Put a line with only `---` between them, in the input and in the output:
+
+```text
+input.txt        output.txt
+3                10
+1 10 2           ---
+---              8
 4
-1 5
-1 8
-3
-
-output.txt
-1
----
-2
+1 5 8 3
 ```
 
-Each matched input/output file pair can hold one case or multiple `---`-separated cases. Mixed layouts are valid, so `input/1.txt` can be one case while `input/2.txt` contains `2.1`, `2.2`, and so on.
+If both layouts exist, the folders win. `--input-dir` and `--output-dir` win over both.
 
-### Stress test
+## Failing stress tests
 
-```bash
-npx exvex stress solution.cpp brute.cpp gen.cpp
-npx exvex stress solution.py brute.py gen.py --iterations=500 --timeout=2000
-npx exvex stress solution.py brute.py gen.py --iterations 500 --timeout 2000
-npx exvex stress solution.py brute.py gen.py --json
-```
+exvex writes these files to `.exvex/stress/` when it finds a wrong answer, a crash or a timeout:
 
-All long options support both forms: `--option=value` and `--option value`.
+| File                  | What it holds                      |
+| --------------------- | ---------------------------------- |
+| `failing-input.txt`   | The input that broke your solution |
+| `solution-output.txt` | What your solution printed         |
+| `brute-output.txt`    | What the brute force printed       |
+| `metadata.json`       | Which round failed, and why        |
 
-To pass a positional filename that starts with `-`, stop option parsing first:
+A new failure replaces the last one. Set `stressArtifactMode` to `timestamp` to keep them all.
 
-```bash
-npx exvex -- --help
-npx exvex test -- --main.py
-npx exvex stress -- --solution.py --brute.py --gen.py
-```
+## Settings
 
-On first mismatch or runtime failure, exvex writes failing input, both outputs, and `metadata.json` to `.exvex/stress/`. Set `stressArtifactMode` to `"timestamp"` if you want each failure preserved in its own directory instead of overwriting latest one.
-
-### Options at a glance
-
-- `--input FILE` or `--input=FILE`: read stdin from file in run mode
-- `--input-dir DIR` or `--input-dir=DIR`: override judge input path
-- `--output-dir DIR` or `--output-dir=DIR`: override judge output path
-- `--iterations N` or `--iterations=N`: set stress-test iteration count, default `100`
-- `--preset NAME` or `--preset=NAME`: init preset, one of `run`, `test`, `stress`
-- `--run`, `--test`, `--stress`: init preset shortcuts for `run`, `test`, `stress`
-- `--json`: print machine-readable JSON for run, judge, stress, or init mode
-- `--timeout MS` or `--timeout=MS`: set timeout in milliseconds, default `2000`
-- `--timeout 0`: disable timeout entirely
-- Compile steps use at least 30000ms unless timeout is disabled; the configured timeout still applies to program execution.
-- `--no-cache`: bypass compile cache for current invocation
-- `--contest`: scaffold `a/`, `b/`, `c/` problem folders during init
-- `--vscode`: generate `.vscode/tasks.json` during init
-- `--gitignore`: append `.exvex/` to `.gitignore` during init
-- `[path]`: init target directory; defaults to current directory
-- `--entry FILE`: init entry filename for run/test presets
-- `--input-dir DIR`, `--output-dir DIR`: init custom sample paths for test preset
-- `--solution FILE`, `--brute FILE`, `--generator FILE`: init stress filenames
-- `--yes`: accept init defaults without prompting
-- `--force`: overwrite existing init scaffold files
-- `--version` or `-v`: print CLI version
-- `--help` or `-h`: print help
-- `--`: stop option parsing so later arguments are treated as positional filenames
-
-## Behavior Notes
-
-- Compiled artifacts are cached under `.exvex/cache/` by default for C, C++, Java, Go, Rust, and Kotlin
-- `--no-cache` uses temporary build artifacts instead of reusing cached ones
-- Judge mode defaults to `input.txt` and `output.txt`, and also supports `input/` and `output/` directories
-- Judge mode auto-falls back to `input.txt` and `output.txt` with `---` separators when default sample directories are absent
-- If both directory mode and single-file mode exist, directory mode wins unless CLI/config explicitly points at files
-- Output comparison normalizes line endings and ignores trailing whitespace at end of output
-- Stress failures write `failing-input.txt`, `solution-output.txt`, and `brute-output.txt` under `.exvex/stress/`
-- Stress failures also write `metadata.json` with iteration number, failure reason, and summary message
-- JSON error output includes structured codes for parse, config, and missing-toolchain failures
-- Extensionless files work when exvex can detect language from a shebang or recognizable source pattern
-- `npx exvex init` defaults to a C++ sample-judge scaffold when run non-interactively with no extra flags
-- init language defaults to `cpp`; init preset defaults to `test`
-- Generated VS Code tasks reuse normalized scaffold paths, so inputs like `./samples\\in` become stable `samples/in` task arguments
-- `retainTempArtifactsOnSuccess` and `retainTempArtifactsOnFailure` control whether `--no-cache` build artifacts are kept
-- `stressArtifactMode` controls whether stress failures overwrite `.exvex/stress/` or create timestamped directories
-
-## Supported Languages
-
-- `.c` via `gcc -O2 -std=c11`
-- `.cpp` via `g++ -O2 -std=c++17`
-- `.py` via `python3`
-- `.java` via `javac` + `java`
-- `.js` via `node`
-- `.go` via `go build`
-- `.rs` via `rustc -O`
-- `.kt` via `kotlinc` + `java -jar`
-- `.php` via `php`
-- `.rb` via `ruby`
-
-Extensionless scripts are also supported when they include a recognizable shebang such as `#!/usr/bin/env node` or `#!/usr/bin/env python3`.
-
-## Configuration
-
-Create `exvex.config.json` in the working directory to override defaults:
+Everything works without a config file. To change something, add `exvex.config.json` to the folder you run exvex from, with only the settings you need:
 
 ```json
 {
-  "c": "gcc -O2 -std=c11",
-  "cpp": "g++ -O2 -std=c++17",
-  "python": "python3",
-  "javaCompiler": "javac",
-  "javaRuntime": "java",
-  "javascript": "node",
-  "go": "go build",
-  "rust": "rustc -O",
-  "kotlinCompiler": "kotlinc",
-  "kotlinRuntime": "java",
-  "php": "php",
-  "ruby": "ruby",
-  "timeout": 2000,
-  "cacheDir": ".exvex/cache",
-  "inputDir": "input.txt",
-  "outputDir": "output.txt",
-  "retainTempArtifactsOnSuccess": false,
-  "retainTempArtifactsOnFailure": false,
-  "stressArtifactMode": "overwrite"
+  "cpp": "g++ -O2 -std=c++20",
+  "timeout": 5000
 }
 ```
 
-Config command values are tokenized directly by exvex. Keep them as executable-plus-arguments strings such as `"python3"` or `"g++ -O2 -std=c++20"`, not shell pipelines or shell-only syntax. Prefer PATH-based commands such as `"g++ -O2 -std=c++17"` when possible; only use an absolute compiler path when that path is stable on your machine.
+| Setting                           | Default                           | Purpose                                          |
+| --------------------------------- | --------------------------------- | ------------------------------------------------ |
+| `c`                               | `gcc -O2 -std=c11`                | Compile C                                        |
+| `cpp`                             | `g++ -O2 -std=c++17`              | Compile C++                                      |
+| `go`                              | `go build`                        | Compile Go                                       |
+| `rust`                            | `rustc -O`                        | Compile Rust                                     |
+| `javaCompiler`, `javaRuntime`     | `javac`, `java`                   | Compile and run Java                             |
+| `kotlinCompiler`, `kotlinRuntime` | `kotlinc`, `java`                 | Compile and run Kotlin                           |
+| `python`                          | `python3`, or `python` on Windows | Run Python                                       |
+| `javascript`                      | `node`                            | Run JavaScript                                   |
+| `php`                             | `php`                             | Run PHP                                          |
+| `ruby`                            | `ruby`                            | Run Ruby                                         |
+| `timeout`                         | `2000`                            | Time limit in milliseconds                       |
+| `inputDir`                        | `input.txt`                       | File or folder with the sample inputs            |
+| `outputDir`                       | `output.txt`                      | File or folder with the expected outputs         |
+| `cacheDir`                        | `.exvex/cache`                    | Where compiled programs are kept                 |
+| `stressArtifactMode`              | `overwrite`                       | `timestamp` keeps every failing case             |
+| `retainTempArtifactsOnSuccess`    | `false`                           | Keep `--no-cache` builds after a run that worked |
+| `retainTempArtifactsOnFailure`    | `false`                           | Keep `--no-cache` builds after a run that failed |
 
-On Windows, exvex first uses the configured `gcc`/`g++` from `PATH`, matching common editor runners. If a bare `gcc`/`g++` command is present but cannot start, exvex falls back to common MSYS2 locations (`C:/msys64/ucrt64/bin`, `C:/msys64/mingw64/bin`, then `C:/msys64/clang64/bin`) and prepends that directory while running the compiled executable so required DLLs are available. Explicit compiler paths never fall back.
+Write a command as a program and its arguments. exvex starts it directly, so pipes and other shell features do not work.
 
-## Sample Directory Layout
+## Good to know
 
-```text
-problem/
-|-- main.cpp
-|-- input/
-|   |-- 1.txt
-|   `-- 2.txt
-`-- output/
-    |-- 1.txt
-    `-- 2.txt
-```
+- **Fetching is private to your browser.** While `fetch` waits, it only accepts problems from a browser extension on this computer, never from a website.
+- **Config files run commands.** Read `exvex.config.json` before you use exvex in a folder someone else sent you.
+- **Solutions are not sandboxed.** They run with your permissions, like any program you start.
+- **Comparing answers.** Line endings and blank space at the very end are ignored. Everything else must match.
+- **Local debugging.** C and C++ builds define `DEBUG` and `CPH`, and every program gets both as environment variables. Use them for output you want only on your computer.
+- **Running at once.** If a test fails while others are running, exvex checks it again alone, so solutions that share a file are not blamed. Use `--jobs 1` for the most exact times.
+- **Large output.** When exvex checks a program's output, it stops the program after 64 MB.
+- **Compile time.** Compiling gets at least 30 seconds, whatever your time limit is.
+- **Cache size.** The cache keeps the 50 most recent builds.
+- **No extension.** exvex reads the first line, such as `#!/usr/bin/env python3`, then looks for patterns it knows.
+- **Windows compilers.** Without `g++` or `gcc` on your PATH, exvex also looks in the MSYS2 folders under `C:/msys64`.
 
-Each matched input/output file pair can hold one case or multiple `---`-separated cases. Mixed layouts are valid, so `input/1.txt` can be one case while `input/2.txt` contains `2.1`, `2.2`, and so on.
+## Links
 
-## Single-File Sample Layout
-
-```text
-problem/
-|-- main.cpp
-|-- input.txt
-`-- output.txt
-```
-
-Use a separator line containing only `---` between cases in both files.
-
-```txt
-input.txt
-21
----
-7
-
-output.txt
-42
----
-14
-```
-
-## License
-
-MIT
+[Website](https://exvex.js.org) · [Changelog](https://github.com/kiron0/exvex/blob/main/CHANGELOG.md) · [Report a bug](https://github.com/kiron0/exvex/issues) · [Contribute](https://github.com/kiron0/exvex/blob/main/CONTRIBUTING.md) · [MIT license](LICENSE)

@@ -9,7 +9,7 @@ export const CONFIG_FILENAME = "exvex.config.json";
 export const DEFAULT_TIMEOUT_MS = 2000;
 export const DEFAULT_STRESS_ITERATIONS = 100;
 
-export const DEFAULT_CONFIG: ResolvedExvexConfig = {
+const DEFAULT_CONFIG: ResolvedExvexConfig = {
   c: "gcc -O2 -std=c11",
   cpp: "g++ -O2 -std=c++17",
   python: process.platform === "win32" ? "python" : "python3",
@@ -31,7 +31,7 @@ export const DEFAULT_CONFIG: ResolvedExvexConfig = {
   stressArtifactMode: "overwrite",
 };
 
-export const LANGUAGE_EXTENSIONS: Record<string, SupportedLanguage> = {
+const LANGUAGE_EXTENSIONS: Record<string, SupportedLanguage> = {
   ".c": "c",
   ".cpp": "cpp",
   ".py": "python",
@@ -342,6 +342,10 @@ export function normalizeOutput(output: string) {
   return output.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
 }
 
+export function isSameOutput(left: string, right: string) {
+  return left === right || normalizeOutput(left) === normalizeOutput(right);
+}
+
 export function sortCaseNames(names: string[]) {
   return [...names].sort((left, right) =>
     left.localeCompare(right, undefined, {
@@ -366,7 +370,25 @@ const WINDOWS_STATUS_DESCRIPTIONS: Record<number, string> = {
   0xc00000fd: "stack overflow",
 };
 
-export function describeExitCode(exitCode: number | null) {
+const SIGNAL_DESCRIPTIONS: Partial<Record<NodeJS.Signals, string>> = {
+  SIGABRT: "aborted",
+  SIGBUS: "bus error",
+  SIGFPE: "arithmetic error, such as division by zero",
+  SIGILL: "illegal instruction",
+  SIGKILL: "killed",
+  SIGSEGV: "segmentation fault",
+  SIGTRAP: "trap, such as undefined behavior",
+};
+
+export function describeExitCode(
+  exitCode: number | null,
+  signal?: NodeJS.Signals | null,
+) {
+  if (signal) {
+    const description = SIGNAL_DESCRIPTIONS[signal];
+    return description ? `${description} (${signal})` : signal;
+  }
+
   if (exitCode === null) {
     return "unknown exit";
   }

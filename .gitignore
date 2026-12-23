@@ -1,7 +1,6 @@
 /dist
 /node_modules
 .exvex-pack.txt
-.exvex-pack-test.txt
 
 .exvex
 
@@ -15,6 +14,7 @@ screenshots/
 *.png
 *.jpg
 *.jpeg
+!/assets/*.png
 
 # Temporary folders
 tmp/
