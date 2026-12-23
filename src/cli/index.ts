@@ -1,7 +1,7 @@
 import type * as ClackPrompts from "@clack/prompts";
 import pkg from "../../package.json";
 import { realpathSync, statSync } from "fs";
-import { basename, resolve } from "path";
+import { basename, relative, resolve } from "path";
 import type { Readable, Writable } from "stream";
 import { fileURLToPath, pathToFileURL } from "url";
 import type { JudgeSummary, RunRequest, StressSummary } from "../interface";
@@ -12,6 +12,7 @@ import {
   type InitPreset,
   type InitSummary,
 } from "./init";
+import { formatArg } from "./commands";
 import { formatDurationMs, runFile, runJudge, runStress } from "../lib";
 import { CONFIG_FILENAME, describeExitCode } from "../utils";
 
@@ -46,6 +47,7 @@ type ParsedCliArgs =
       inputDir?: string;
       outputDir?: string;
       timeoutMs?: number;
+      jobs?: number;
       useCache: boolean;
     }
   | {
@@ -57,6 +59,7 @@ type ParsedCliArgs =
       generatorFile: string;
       iterations?: number;
       timeoutMs?: number;
+      jobs?: number;
       useCache: boolean;
     }
   | {
@@ -88,6 +91,7 @@ export interface CliDependencies {
   stdout: Writable;
   stderr: Writable;
   isTty: boolean;
+  canPrompt?: boolean;
   logger: CliLogger;
   runFile: typeof runFile;
   runJudge: typeof runJudge;
@@ -103,6 +107,7 @@ const defaultCliDependencies: CliDependencies = {
   stdout: process.stdout,
   stderr: process.stderr,
   isTty: Boolean(process.stdout.isTTY),
+  canPrompt: Boolean(process.stdin.isTTY && process.stdout.isTTY),
   logger: console,
   runFile,
   runJudge,
@@ -858,6 +863,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
   let inputDir: string | undefined;
   let outputDir: string | undefined;
   let timeoutMs: number | undefined;
+  let jobs: number | undefined;
   let useCache = true;
   let json = false;
 
@@ -897,6 +903,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
         "--input-dir",
         "--output-dir",
         "--timeout",
+        "--jobs",
         "--json",
         "--no-cache",
         "--",
@@ -914,6 +921,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
         "--input-dir",
         "--output-dir",
         "--timeout",
+        "--jobs",
         "--json",
         "--no-cache",
         "--",
@@ -931,6 +939,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
         "--input-dir",
         "--output-dir",
         "--timeout",
+        "--jobs",
         "--json",
         "--no-cache",
         "--",
@@ -939,6 +948,13 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
     if (timeoutOption) {
       timeoutMs = parseIntegerOption("--timeout", timeoutOption.value);
       index = timeoutOption.nextIndex;
+      continue;
+    }
+
+    const jobsOption = parseOptionValue(args, index, "--jobs");
+    if (jobsOption) {
+      jobs = parseIntegerOption("--jobs", jobsOption.value, { min: 1 });
+      index = jobsOption.nextIndex;
       continue;
     }
 
@@ -961,6 +977,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
     inputDir,
     outputDir,
     timeoutMs,
+    ...(jobs === undefined ? {} : { jobs }),
     useCache,
     ...(json ? { json: true } : {}),
   };
@@ -970,6 +987,7 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
   const positionals: string[] = [];
   let iterations: number | undefined;
   let timeoutMs: number | undefined;
+  let jobs: number | undefined;
   let useCache = true;
   let json = false;
 
@@ -996,6 +1014,7 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
       reservedOptions: [
         "--iterations",
         "--timeout",
+        "--jobs",
         "--json",
         "--no-cache",
         "--",
@@ -1014,6 +1033,7 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
       reservedOptions: [
         "--iterations",
         "--timeout",
+        "--jobs",
         "--json",
         "--no-cache",
         "--",
@@ -1022,6 +1042,13 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
     if (timeoutOption) {
       timeoutMs = parseIntegerOption("--timeout", timeoutOption.value);
       index = timeoutOption.nextIndex;
+      continue;
+    }
+
+    const jobsOption = parseOptionValue(args, index, "--jobs");
+    if (jobsOption) {
+      jobs = parseIntegerOption("--jobs", jobsOption.value, { min: 1 });
+      index = jobsOption.nextIndex;
       continue;
     }
 
@@ -1046,6 +1073,7 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
     generatorFile: positionals[2],
     iterations,
     timeoutMs,
+    ...(jobs === undefined ? {} : { jobs }),
     useCache,
     ...(json ? { json: true } : {}),
   };
@@ -1342,8 +1370,8 @@ export function getHelpText() {
   return `
 Usage:
   exvex <entry> [--input=FILE] [--timeout=MS] [--no-cache]
-  exvex test [entry] [--input-dir=DIR] [--output-dir=DIR] [--timeout=MS] [--no-cache]
-  exvex stress <solution> <brute> <generator> [--iterations=N] [--timeout=MS] [--no-cache]
+  exvex test [entry] [--input-dir=DIR] [--output-dir=DIR] [--timeout=MS] [--jobs=N] [--no-cache]
+  exvex stress <solution> <brute> <generator> [--iterations=N] [--timeout=MS] [--jobs=N] [--no-cache]
   exvex init [language] [path] [--preset=run|test|stress] [--contest] [--vscode] [--gitignore] [--yes] [--force] [--json]
   exvex --version
   exvex --help
@@ -1359,6 +1387,7 @@ Options:
   --input-dir=DIR  Input path for judge mode (also: --input-dir DIR)
   --output-dir=DIR Output path for judge mode (also: --output-dir DIR)
   --iterations=N   Number of stress iterations (default: 100; also: --iterations N)
+  --jobs=N         Programs to run at once in test and stress mode (default: half of the CPU cores)
   --preset=NAME    Init preset: run, test, or stress
   --json           Print machine-readable JSON summaries for run, test, stress, or init mode
   --timeout=MS     Override execution timeout in milliseconds; use 0 to disable timeout
@@ -1394,6 +1423,10 @@ function emitJson(logger: CliLogger, payload: unknown) {
 
 function getJsonErrorCode(message: string) {
   const normalizedMessage = message.toLowerCase();
+
+  if (message.startsWith("Compilation (")) {
+    return "CLI_ERROR";
+  }
 
   if (
     message.includes("Unknown option:") ||
@@ -1454,6 +1487,7 @@ const SPACE_SEPARATED_VALUE_OPTIONS = new Set([
   "--input-dir",
   "--output-dir",
   "--iterations",
+  "--jobs",
   "--preset",
   "--entry",
   "--solution",
@@ -1542,6 +1576,7 @@ function logStressSummary(
   summary: StressSummary,
   logger: CliLogger,
   isTty: boolean,
+  cwd: string,
 ) {
   if (summary.success) {
     logger.log(
@@ -1559,7 +1594,9 @@ function logStressSummary(
   }
 
   if (summary.artifactDir) {
-    logger.log(`  Artifacts: ${summary.artifactDir}`);
+    logger.log(
+      `  Artifacts: ${relative(cwd, summary.artifactDir) || summary.artifactDir}`,
+    );
   }
 }
 
@@ -1577,20 +1614,18 @@ function logRunFailure(
 
   logger.error(
     colorize(
-      `Process failed: ${describeExitCode(result.exitCode)}.`,
+      `Process failed: ${describeExitCode(result.exitCode, result.signal)}.`,
       "red",
       isTty,
     ),
   );
-
-  const stderr = result.stderr.trim();
-
-  if (stderr) {
-    logger.error(stderr);
-  }
 }
 
-function logInitSummary(summary: InitSummary, logger: CliLogger) {
+function logInitSummary(
+  summary: InitSummary,
+  logger: CliLogger,
+  targetPath?: string,
+) {
   const heading =
     summary.overwrittenPaths.length > 0
       ? "Created/updated files:"
@@ -1607,6 +1642,9 @@ function logInitSummary(summary: InitSummary, logger: CliLogger) {
 
   logger.log("");
   logger.log("Next:");
+  if (targetPath) {
+    logger.log(`  cd ${formatArg(targetPath)}`);
+  }
   logger.log(`  ${summary.nextCommand}`);
 }
 
@@ -1615,10 +1653,11 @@ export async function runCli(
   dependencies: CliDependencies = defaultCliDependencies,
 ) {
   const { logger } = dependencies;
+  const canPrompt = dependencies.canPrompt ?? dependencies.isTty;
   let parsedArgs: string[] | undefined;
 
   try {
-    if (args.length === 0 && dependencies.isTty) {
+    if (args.length === 0 && canPrompt) {
       const interactiveArgs = await (dependencies.promptForArgs
         ? dependencies.promptForArgs()
         : promptForInteractiveArgs(dependencies.cwd()));
@@ -1633,7 +1672,7 @@ export async function runCli(
     if (
       (parsedArgs ?? args).length === 1 &&
       (parsedArgs ?? args)[0] === "init" &&
-      dependencies.isTty
+      canPrompt
     ) {
       const initArgs = await (dependencies.promptForInitArgs
         ? dependencies.promptForInitArgs()
@@ -1698,6 +1737,7 @@ export async function runCli(
         inputDir: parsed.inputDir,
         outputDir: parsed.outputDir,
         timeoutMs: parsed.timeoutMs,
+        jobs: parsed.jobs,
         useCache: parsed.useCache,
       });
 
@@ -1732,7 +1772,7 @@ export async function runCli(
       if (parsed.json) {
         emitJson(logger, summary);
       } else {
-        logInitSummary(summary, logger);
+        logInitSummary(summary, logger, parsed.path);
       }
       return 0;
     }
@@ -1745,13 +1785,14 @@ export async function runCli(
       cwd: dependencies.cwd(),
       iterations: parsed.iterations,
       timeoutMs: parsed.timeoutMs,
+      jobs: parsed.jobs,
       useCache: parsed.useCache,
     });
 
     if (jsonMode) {
       emitJson(logger, summary);
     } else {
-      logStressSummary(summary, logger, dependencies.isTty);
+      logStressSummary(summary, logger, dependencies.isTty, dependencies.cwd());
     }
     return summary.success ? 0 : 1;
   } catch (error) {
@@ -1770,14 +1811,42 @@ export async function runCli(
   }
 }
 
+async function flushOutput(stream: Writable) {
+  if (!stream.writable) {
+    return;
+  }
+
+  await new Promise<void>((resolvePromise) => {
+    stream.write("", () => resolvePromise());
+  });
+}
+
+function exitWhenOutputCloses(stream: NodeJS.WriteStream) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE") {
+      process.exit(0);
+    }
+
+    throw error;
+  });
+}
+
 export async function main(
   args: string[] = process.argv.slice(2),
   dependencies: CliDependencies = defaultCliDependencies,
 ) {
   const exitCode = await runCli(args, dependencies);
+  await Promise.all([
+    flushOutput(dependencies.stdout),
+    flushOutput(dependencies.stderr),
+  ]);
 
   if (exitCode !== 0) {
     process.exit(exitCode);
+  }
+
+  if (dependencies.stdin === process.stdin) {
+    process.stdin.destroy();
   }
 }
 
@@ -1811,5 +1880,7 @@ export function isCliEntrypoint(
 }
 
 if (isCliEntrypoint()) {
+  exitWhenOutputCloses(process.stdout);
+  exitWhenOutputCloses(process.stderr);
   void main();
 }

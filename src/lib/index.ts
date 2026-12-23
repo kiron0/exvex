@@ -1,10 +1,10 @@
-import { spawn } from "child_process";
 import { createHash } from "crypto";
 import {
   access,
   copyFile,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rm,
@@ -21,6 +21,21 @@ import {
   relative,
   resolve,
 } from "path";
+import {
+  createBuildDirectory,
+  discardBuildDirectory,
+  markBuildAsUsed,
+  saveBuild,
+} from "./cache";
+import { getDefaultJobs, mapInParallel } from "./parallel";
+import {
+  MAX_OUTPUT_BYTES,
+  runProcess,
+  trackTemporaryPath,
+  untrackTemporaryPath,
+  type ProcessRunResult,
+} from "./process";
+import { getCompilationSourceFiles, getSignatureSourceFiles } from "./sources";
 import type {
   ExvexConfig,
   JudgeCase,
@@ -38,6 +53,7 @@ import {
   DEFAULT_STRESS_ITERATIONS,
   detectLanguageFromPath,
   formatDurationMs,
+  isSameOutput,
   MAIN_FILE_NAMES,
   normalizeOutput,
   resolveConfig,
@@ -47,28 +63,6 @@ import {
   describeExitCode,
 } from "../utils";
 
-interface ProcessRunOptions {
-  command: string;
-  args: string[];
-  cwd: string;
-  timeoutMs: number;
-  env?: NodeJS.ProcessEnv;
-  envPathPrepend?: string;
-  inputText?: string;
-  inputStream?: NodeJS.ReadableStream | null;
-  stdoutStream?: NodeJS.WritableStream | null;
-  stderrStream?: NodeJS.WritableStream | null;
-}
-
-interface ProcessRunResult {
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-  durationMs: number;
-  timeoutMs: number;
-  timedOut: boolean;
-}
-
 interface PreparedExecution {
   command: string[];
   artifactPath?: string;
@@ -77,8 +71,9 @@ interface PreparedExecution {
 }
 
 type NativeLanguage = "c" | "cpp" | "go" | "rust";
+const DETECTION_BYTES = 8192;
 const MIN_COMPILE_TIMEOUT_MS = 30000;
-const COMPILE_CACHE_VERSION = "compile-v2";
+const COMPILE_CACHE_VERSION = "compile-v3";
 
 interface StressArtifactMetadata {
   failureReason:
@@ -115,42 +110,6 @@ function stripJavaAnnotationsForSignatureMatching(content: string) {
     /^\s*(?:@[A-Za-z_][\w.]*(?:\([^)\r\n]*\))?\s*)+/gm,
     "",
   );
-}
-
-function terminateProcessTree(pid: number) {
-  if (process.platform === "win32") {
-    try {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-        windowsHide: true,
-        stdio: "ignore",
-      });
-      killer.once("error", () => {
-        try {
-          process.kill(pid, "SIGKILL");
-        } catch {
-          // Ignore failures when the process is already gone.
-        }
-      });
-    } catch {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Ignore failures when the process is already gone.
-      }
-    }
-
-    return;
-  }
-
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Ignore failures when the process is already gone.
-    }
-  }
 }
 
 function resolveFrom(baseDir: string, filePath: string) {
@@ -218,7 +177,7 @@ function ensurePositiveInteger(value: number, label: string) {
   }
 }
 
-const INLINE_JUDGE_CASE_SEPARATOR = /^\s*---+\s*$/;
+const INLINE_JUDGE_CASE_SEPARATOR = /^\s*---\s*$/;
 
 function splitInlineJudgeCases(content: string) {
   const normalized = content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -396,6 +355,18 @@ function detectLanguageFromContent(content: string): SupportedLanguage | null {
   return null;
 }
 
+async function readFileStart(filePath: string) {
+  const file = await open(filePath, "r");
+
+  try {
+    const buffer = Buffer.alloc(DETECTION_BYTES);
+    const { bytesRead } = await file.read(buffer, 0, DETECTION_BYTES, 0);
+    return buffer.toString("utf8", 0, bytesRead);
+  } finally {
+    await file.close();
+  }
+}
+
 export async function detectLanguageForFile(filePath: string) {
   const extensionLanguage = detectLanguageFromPath(filePath);
 
@@ -404,8 +375,7 @@ export async function detectLanguageForFile(filePath: string) {
   }
 
   try {
-    const content = await readFile(filePath, "utf8");
-    return detectLanguageFromContent(content.slice(0, 8192));
+    return detectLanguageFromContent(await readFileStart(filePath));
   } catch {
     return null;
   }
@@ -416,7 +386,10 @@ async function getDetectedSourceFiles(cwd: string) {
   const detected: DetectedSourceFile[] = [];
 
   for (const entry of entries) {
-    if (!entry.isFile()) {
+    const isSourceName =
+      detectLanguageFromPath(entry.name) !== null || extname(entry.name) === "";
+
+    if (!entry.isFile() || !isSourceName) {
       continue;
     }
 
@@ -444,7 +417,7 @@ function getProcessFailureMessage(
 ) {
   const header = result.timedOut
     ? `${action} timed out after ${result.timeoutMs}ms.`
-    : `${action} failed: ${describeExitCode(result.exitCode)}.`;
+    : `${action} failed: ${describeExitCode(result.exitCode, result.signal)}.`;
   const details = [header, `Command: ${formatCommandForDisplay(command)}`];
 
   const stderr = result.stderr.trim();
@@ -465,34 +438,6 @@ function formatCommandForDisplay(command: string[]) {
       /[\s"]/u.test(part) ? `"${part.replace(/"/g, '\\"')}"` : part,
     )
     .join(" ");
-}
-
-function getCommandNotFoundMessage(command: string) {
-  const isExplicitPath =
-    isAbsolute(command) ||
-    /^[A-Za-z]:[\\/]/.test(command) ||
-    /[\\/]/.test(command);
-
-  if (isExplicitPath) {
-    return `Required command not found: "${command}". Verify the path exists or use a PATH command such as "g++" in ${CONFIG_FILENAME}.`;
-  }
-
-  return `Required command not found on PATH: "${command}". Install the toolchain, add it to PATH, or override it in ${CONFIG_FILENAME}.`;
-}
-
-function getCommandStartFailureMessage(
-  command: string,
-  error: NodeJS.ErrnoException,
-) {
-  if (error.code === "ENOENT") {
-    return getCommandNotFoundMessage(command);
-  }
-
-  if (error.code === "EPERM" || error.code === "UNKNOWN") {
-    return `Failed to start required command "${command}" (${error.code}). Verify the toolchain is installed, compatible with this system, and available on PATH or override it in ${CONFIG_FILENAME}.`;
-  }
-
-  return `Failed to start "${command}": ${error.message}`;
 }
 
 function getRuntimeEnvironment(): NodeJS.ProcessEnv {
@@ -618,289 +563,28 @@ async function resolveNativeCompilerExecutable({
   }
 }
 
-async function runProcess({
-  command,
-  args,
-  cwd,
-  timeoutMs,
-  env,
-  envPathPrepend,
-  inputText,
-  inputStream,
-  stdoutStream,
-  stderrStream,
-}: ProcessRunOptions): Promise<ProcessRunResult> {
-  return await new Promise((resolvePromise, rejectPromise) => {
-    const startedAt = performance.now();
-    const useProcessGroup = process.platform !== "win32";
-    const processEnv = env ?? process.env;
-    const spawnEnv = envPathPrepend
-      ? {
-          ...processEnv,
-          PATH: `${envPathPrepend}${process.platform === "win32" ? ";" : ":"}${processEnv.PATH ?? ""}`,
-        }
-      : processEnv;
-    let child: ReturnType<typeof spawn>;
-
-    try {
-      child = spawn(command, args, {
-        cwd,
-        env: spawnEnv,
-        windowsHide: true,
-        detached: useProcessGroup,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-    } catch (error) {
-      rejectPromise(
-        new Error(
-          getCommandStartFailureMessage(
-            command,
-            error as NodeJS.ErrnoException,
-          ),
-        ),
-      );
-      return;
-    }
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-
-    const terminateChild = () => {
-      if (child.exitCode !== null) {
-        return;
-      }
-
-      if (child.pid) {
-        terminateProcessTree(child.pid);
-        return;
-      }
-
-      if (!child.killed) {
-        child.kill("SIGKILL");
-      }
-    };
-
-    const timeoutHandle =
-      timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            terminateChild();
-          }, timeoutMs)
-        : undefined;
-
-    const finish = (callback: () => void) => {
-      if (settled) {
-        return;
-      }
-
-      settled = true;
-
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle);
-      }
-
-      if (inputStream && child.stdin) {
-        inputStream.unpipe(child.stdin);
-      }
-
-      callback();
-    };
-
-    child.once("error", (error) => {
-      terminateChild();
-      finish(() => {
-        rejectPromise(
-          new Error(
-            getCommandStartFailureMessage(
-              command,
-              error as NodeJS.ErrnoException,
-            ),
-          ),
-        );
-      });
-    });
-
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      const value = chunk.toString();
-      stdout += value;
-      stdoutStream?.write(chunk);
-    });
-
-    child.stderr?.on("data", (chunk: Buffer | string) => {
-      const value = chunk.toString();
-      stderr += value;
-      stderrStream?.write(chunk);
-    });
-    child.stdin?.on("error", (error) => {
-      if ((error as NodeJS.ErrnoException).code === "EPIPE") {
-        return;
-      }
-
-      terminateChild();
-      finish(() => {
-        rejectPromise(
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      });
-    });
-
-    child.once("close", (exitCode) => {
-      finish(() => {
-        resolvePromise({
-          exitCode,
-          stdout,
-          stderr,
-          durationMs: performance.now() - startedAt,
-          timeoutMs,
-          timedOut,
-        });
-      });
-    });
-
-    if (inputText !== undefined) {
-      child.stdin?.end(inputText);
-      return;
-    }
-
-    if (inputStream) {
-      if (child.stdin) {
-        inputStream.pipe(child.stdin);
-      }
-      return;
-    }
-
-    child.stdin?.end();
-  });
-}
-
 async function getSourceSignature(
   entryPath: string,
   language: SupportedLanguage,
+  compileArgs: string[],
+  cwd: string,
 ) {
-  const sourceFiles = await getSignatureSourceFiles(entryPath, language);
-  const signatures = await Promise.all(
-    sourceFiles.map(async (file) => {
-      const fileContent = await readFile(file);
-      const contentHash = createHash("sha1").update(fileContent).digest("hex");
-      return `${file}:${contentHash}`;
-    }),
+  const sourceFiles = await getSignatureSourceFiles(
+    entryPath,
+    language,
+    compileArgs,
+    cwd,
   );
+  const signatures: string[] = [];
+
+  for (const file of sourceFiles) {
+    const contentHash = createHash("sha1")
+      .update(await readFile(file))
+      .digest("hex");
+    signatures.push(`${file}:${contentHash}`);
+  }
 
   return signatures.join("|");
-}
-
-async function getSignatureSourceFiles(
-  entryPath: string,
-  language: SupportedLanguage,
-) {
-  const listFilesRecursively = async (directory: string): Promise<string[]> => {
-    const entries = await readdir(directory, { withFileTypes: true });
-    const files = await Promise.all(
-      entries.map(async (entry) => {
-        const currentPath = join(directory, entry.name);
-
-        if (entry.isDirectory()) {
-          return await listFilesRecursively(currentPath);
-        }
-
-        if (entry.isFile()) {
-          return [currentPath];
-        }
-
-        return [];
-      }),
-    );
-
-    return files.flat();
-  };
-
-  if (language === "c" || language === "cpp") {
-    const directory = dirname(entryPath);
-    const headerExtensions =
-      language === "c"
-        ? [".h", ".inc"]
-        : [".h", ".hh", ".hpp", ".hxx", ".inc", ".ipp", ".tpp"];
-    const sourceFiles = (await listFilesRecursively(directory))
-      .filter((filePath) => {
-        const extension = extname(filePath).toLowerCase();
-        return filePath === entryPath || headerExtensions.includes(extension);
-      })
-      .sort();
-
-    return sourceFiles;
-  }
-
-  if (language === "rust") {
-    const directory = dirname(entryPath);
-    const sourceFiles = (await listFilesRecursively(directory))
-      .filter((filePath) => filePath.endsWith(".rs"))
-      .sort();
-
-    return sourceFiles.length > 0 ? sourceFiles : [entryPath];
-  }
-
-  return await getCompilationSourceFiles(entryPath, language);
-}
-
-async function getCompilationSourceFiles(
-  entryPath: string,
-  language: SupportedLanguage,
-) {
-  const listFilesRecursively = async (directory: string): Promise<string[]> => {
-    const entries = await readdir(directory, { withFileTypes: true });
-    const files = await Promise.all(
-      entries.map(async (entry) => {
-        const entryPathInDirectory = join(directory, entry.name);
-
-        if (entry.isDirectory()) {
-          return await listFilesRecursively(entryPathInDirectory);
-        }
-
-        if (entry.isFile()) {
-          return [entryPathInDirectory];
-        }
-
-        return [];
-      }),
-    );
-
-    return files.flat();
-  };
-  const multiFileExtension =
-    language === "java"
-      ? ".java"
-      : language === "go"
-        ? ".go"
-        : language === "kotlin"
-          ? ".kt"
-          : null;
-
-  if (!multiFileExtension) {
-    return [entryPath];
-  }
-
-  const directory = dirname(entryPath);
-  const scannedFiles = (
-    language === "java" || language === "kotlin"
-      ? await listFilesRecursively(directory)
-      : (await readdir(directory, { withFileTypes: true }))
-          .filter((entry) => entry.isFile())
-          .map((entry) => join(directory, entry.name))
-  ).filter((filePath) => {
-    if (!filePath.endsWith(multiFileExtension)) {
-      return false;
-    }
-
-    if (language === "go" && filePath.endsWith("_test.go")) {
-      return false;
-    }
-
-    return true;
-  });
-
-  return [...new Set([...scannedFiles, entryPath])].sort();
 }
 
 export async function getCompilationSourceFilesForTests(
@@ -970,22 +654,93 @@ function getBinaryName(entryPath: string) {
   return `${basename(entryPath, extname(entryPath))}${suffix}`;
 }
 
-async function getCacheBaseDir(cwd: string, config: ResolvedExvexConfig) {
-  const cacheBaseDir = resolve(cwd, config.cacheDir);
-  await mkdir(cacheBaseDir, { recursive: true });
-  return cacheBaseDir;
-}
-
-async function cleanupTempArtifacts(
-  artifactDir: string,
-  useCache: boolean,
-  retainArtifacts: boolean,
-) {
-  if (useCache || retainArtifacts) {
+async function removeTemporaryBuild(directory: string, isRetained: boolean) {
+  if (isRetained) {
+    untrackTemporaryPath(directory);
     return;
   }
 
-  await rm(artifactDir, { recursive: true, force: true });
+  await discardBuildDirectory(directory);
+}
+
+async function buildArtifact({
+  label,
+  language,
+  entryPath,
+  compileParts,
+  compileCommand,
+  config,
+  cwd,
+  useCache,
+  getArtifactPath,
+  compile,
+}: {
+  label: "native" | "java" | "kotlin";
+  language: SupportedLanguage;
+  entryPath: string;
+  compileParts: string[];
+  compileCommand: string;
+  config: ResolvedExvexConfig;
+  cwd: string;
+  useCache: boolean;
+  getArtifactPath: (directory: string) => string;
+  compile: (
+    directory: string,
+  ) => Promise<{ command: string[]; result: ProcessRunResult }>;
+}): Promise<{ directory: string; cleanupPath?: string }> {
+  let cacheDirectory: string | undefined;
+
+  if (useCache) {
+    cacheDirectory = join(
+      resolve(cwd, config.cacheDir),
+      buildCacheKey({
+        entryPath,
+        sourceSignature: await getSourceSignature(
+          entryPath,
+          language,
+          compileParts.slice(1),
+          cwd,
+        ),
+        compileCommand,
+      }),
+    );
+
+    if (await pathExists(getArtifactPath(cacheDirectory))) {
+      await markBuildAsUsed(cacheDirectory);
+      return { directory: cacheDirectory };
+    }
+  }
+
+  let directory: string;
+
+  if (cacheDirectory) {
+    directory = await createBuildDirectory(cacheDirectory);
+  } else {
+    directory = await mkdtemp(join(tmpdir(), `exvex-${label}-`));
+    trackTemporaryPath(directory);
+  }
+
+  const isRetained = !cacheDirectory && config.retainTempArtifactsOnFailure;
+
+  try {
+    const { command, result } = await compile(directory);
+
+    if (result.timedOut || result.exitCode !== 0) {
+      throw new Error(
+        getProcessFailureMessage(`Compilation (${language})`, command, result),
+      );
+    }
+  } catch (error) {
+    await removeTemporaryBuild(directory, isRetained);
+    throw error;
+  }
+
+  if (!cacheDirectory) {
+    return { directory, cleanupPath: directory };
+  }
+
+  await saveBuild(directory, cacheDirectory);
+  return { directory: cacheDirectory };
 }
 
 async function prepareNativeExecution({
@@ -1023,103 +778,98 @@ async function prepareNativeExecution({
     timeoutMs,
   });
 
-  const sourceSignature = await getSourceSignature(entryPath, language);
-  const sourceFiles = await getCompilationSourceFiles(entryPath, language);
   const compileTimeoutMs = getCompileTimeoutMs(timeoutMs);
-  const effectiveCompileCommand = [
-    compileExecutable.command,
-    ...compileParts.slice(1),
-  ].join(" ");
-  const artifactDir = useCache
-    ? join(
-        await getCacheBaseDir(cwd, config),
-        buildCacheKey({
-          entryPath,
-          sourceSignature,
-          compileCommand: effectiveCompileCommand,
-        }),
-      )
-    : await mkdtemp(join(tmpdir(), "exvex-native-"));
-  const artifactPath = join(artifactDir, getBinaryName(entryPath));
+  const getArtifactPath = (directory: string) =>
+    join(directory, getBinaryName(entryPath));
 
-  if (!useCache || !(await pathExists(artifactPath))) {
-    await mkdir(artifactDir, { recursive: true });
-    let compileTarget = entryPath;
-    let compileCwd = cwd;
-    let stagedGoSourceDir: string | undefined;
+  const { directory, cleanupPath } = await buildArtifact({
+    label: "native",
+    language,
+    entryPath,
+    compileParts,
+    compileCommand: [compileExecutable.command, ...compileParts.slice(1)].join(
+      " ",
+    ),
+    config,
+    cwd,
+    useCache,
+    getArtifactPath,
+    compile: async (buildDirectory) => {
+      const outputPath = getArtifactPath(buildDirectory);
+      let compileTarget = entryPath;
+      let compileCwd = cwd;
 
-    if (language === "go") {
-      const stagedSourceDir = await mkdtemp(join(tmpdir(), "exvex-go-src-"));
-      stagedGoSourceDir = stagedSourceDir;
-
-      let syntheticIndex = 0;
-      for (const sourceFile of sourceFiles) {
-        const stagedName = sourceFile.endsWith(".go")
-          ? basename(sourceFile)
-          : `exvex_${(syntheticIndex += 1)}.go`;
-        await copyFile(sourceFile, join(stagedSourceDir, stagedName));
+      if (language === "go") {
+        compileCwd = await stageGoSources(entryPath);
+        compileTarget = ".";
       }
 
-      await writeFile(
-        join(stagedSourceDir, "go.mod"),
-        "module solution\n\ngo 1.21\n",
-      );
-      compileTarget = ".";
-      compileCwd = stagedSourceDir;
-    }
+      const compileArgs =
+        language === "go"
+          ? [...compileParts.slice(1), "-o", outputPath, compileTarget]
+          : language === "c" || language === "cpp"
+            ? [
+                ...compileParts.slice(1),
+                compileTarget,
+                "-o",
+                outputPath,
+                "-D",
+                "DEBUG",
+                "-D",
+                "CPH",
+              ]
+            : [...compileParts.slice(1), compileTarget, "-o", outputPath];
 
-    const compileArgs =
-      language === "go"
-        ? [...compileParts.slice(1), "-o", artifactPath, compileTarget]
-        : language === "c" || language === "cpp"
-          ? [
-              ...compileParts.slice(1),
-              compileTarget,
-              "-o",
-              artifactPath,
-              "-D",
-              "DEBUG",
-              "-D",
-              "CPH",
-            ]
-          : [...compileParts.slice(1), compileTarget, "-o", artifactPath];
-    let compileResult: ProcessRunResult;
-    try {
-      compileResult = await runProcess({
-        command: compileExecutable.command,
-        args: compileArgs,
-        cwd: compileCwd,
-        timeoutMs: compileTimeoutMs,
-        envPathPrepend: compileExecutable.envPathPrepend,
-      });
-    } finally {
-      if (stagedGoSourceDir) {
-        await rm(stagedGoSourceDir, { recursive: true, force: true });
+      try {
+        return {
+          command: [compileExecutable.command, ...compileArgs],
+          result: await runProcess({
+            command: compileExecutable.command,
+            args: compileArgs,
+            cwd: compileCwd,
+            timeoutMs: compileTimeoutMs,
+            envPathPrepend: compileExecutable.envPathPrepend,
+          }),
+        };
+      } finally {
+        if (language === "go") {
+          await discardBuildDirectory(compileCwd);
+        }
       }
-    }
-
-    if (compileResult.timedOut || compileResult.exitCode !== 0) {
-      await cleanupTempArtifacts(
-        artifactDir,
-        useCache,
-        config.retainTempArtifactsOnFailure,
-      );
-      throw new Error(
-        getProcessFailureMessage(
-          `Compilation (${language})`,
-          [compileExecutable.command, ...compileArgs],
-          compileResult,
-        ),
-      );
-    }
-  }
+    },
+  });
+  const artifactPath = getArtifactPath(directory);
 
   return {
     command: [artifactPath],
     artifactPath,
-    cleanupPath: useCache ? undefined : artifactDir,
+    cleanupPath,
     envPathPrepend: compileExecutable.envPathPrepend,
   };
+}
+
+async function stageGoSources(entryPath: string) {
+  const directory = await mkdtemp(join(tmpdir(), "exvex-go-src-"));
+  trackTemporaryPath(directory);
+
+  try {
+    const sourceFiles = await getCompilationSourceFiles(entryPath, "go");
+    let syntheticIndex = 0;
+
+    for (const sourceFile of sourceFiles) {
+      const stagedName = sourceFile.endsWith(".go")
+        ? basename(sourceFile)
+        : `exvex_${(syntheticIndex += 1)}.go`;
+      await copyFile(sourceFile, join(directory, stagedName));
+    }
+
+    await writeFile(join(directory, "go.mod"), "module solution\n\ngo 1.21\n");
+  } catch (error) {
+    await discardBuildDirectory(directory);
+    throw error;
+  }
+
+  return directory;
 }
 
 async function prepareKotlinExecution({
@@ -1147,80 +897,63 @@ async function prepareKotlinExecution({
   }
 
   const compileTimeoutMs = getCompileTimeoutMs(timeoutMs);
-  const sourceSignature = await getSourceSignature(entryPath, "kotlin");
-  const sourceFiles = await getCompilationSourceFiles(entryPath, "kotlin");
-  const artifactDir = useCache
-    ? join(
-        await getCacheBaseDir(cwd, config),
-        buildCacheKey({
-          entryPath,
-          sourceSignature,
-          compileCommand: config.kotlinCompiler,
-        }),
-      )
-    : await mkdtemp(join(tmpdir(), "exvex-kotlin-"));
-  const artifactPath = join(
-    artifactDir,
-    `${basename(entryPath, extname(entryPath))}.jar`,
-  );
+  const getArtifactPath = (directory: string) =>
+    join(directory, `${basename(entryPath, extname(entryPath))}.jar`);
 
-  if (!useCache || !(await pathExists(artifactPath))) {
-    await mkdir(artifactDir, { recursive: true });
-    const compileInput = sourceFiles.some((file) => !file.endsWith(".kt"))
-      ? await stageMultiFileSourcesWithExtension({
-          entryPath,
-          sourceFiles,
-          artifactDir,
-          requiredExtension: ".kt",
-        })
-      : null;
-    const compileSourceFiles = compileInput?.stagedSourceFiles ?? sourceFiles;
-    const compileCwd = compileInput?.stagedSourceDir ?? cwd;
+  const { directory, cleanupPath } = await buildArtifact({
+    label: "kotlin",
+    language: "kotlin",
+    entryPath,
+    compileParts,
+    compileCommand: config.kotlinCompiler,
+    config,
+    cwd,
+    useCache,
+    getArtifactPath,
+    compile: async (buildDirectory) => {
+      const sourceFiles = await getCompilationSourceFiles(entryPath, "kotlin");
+      const compileInput = sourceFiles.some((file) => !file.endsWith(".kt"))
+        ? await stageMultiFileSourcesWithExtension({
+            entryPath,
+            sourceFiles,
+            artifactDir: buildDirectory,
+            requiredExtension: ".kt",
+          })
+        : null;
+      const compileArgs = [
+        ...compileParts.slice(1),
+        ...(compileInput?.stagedSourceFiles ?? sourceFiles),
+        "-include-runtime",
+        "-d",
+        getArtifactPath(buildDirectory),
+      ];
 
-    const compileArgs = [
-      ...compileParts.slice(1),
-      ...compileSourceFiles,
-      "-include-runtime",
-      "-d",
-      artifactPath,
-    ];
-    let compileResult: ProcessRunResult;
-    try {
-      compileResult = await runProcess({
-        command: compileParts[0],
-        args: compileArgs,
-        cwd: compileCwd,
-        timeoutMs: compileTimeoutMs,
-      });
-    } finally {
-      if (compileInput) {
-        await rm(compileInput.stagedSourceDir, {
-          recursive: true,
-          force: true,
-        });
+      try {
+        return {
+          command: [compileParts[0]!, ...compileArgs],
+          result: await runProcess({
+            command: compileParts[0]!,
+            args: compileArgs,
+            cwd: compileInput?.stagedSourceDir ?? cwd,
+            timeoutMs: compileTimeoutMs,
+          }),
+        };
+      } finally {
+        if (compileInput) {
+          await rm(compileInput.stagedSourceDir, {
+            recursive: true,
+            force: true,
+          });
+        }
       }
-    }
-
-    if (compileResult.timedOut || compileResult.exitCode !== 0) {
-      await cleanupTempArtifacts(
-        artifactDir,
-        useCache,
-        config.retainTempArtifactsOnFailure,
-      );
-      throw new Error(
-        getProcessFailureMessage(
-          "Compilation (kotlin)",
-          [compileParts[0], ...compileArgs],
-          compileResult,
-        ),
-      );
-    }
-  }
+    },
+  });
+  const artifactPath = getArtifactPath(directory);
 
   return {
     command: [...runtimeParts, "-jar", artifactPath],
     artifactPath,
-    cleanupPath: useCache ? undefined : artifactDir,
+    cleanupPath,
   };
 }
 
@@ -1255,83 +988,67 @@ async function prepareJavaExecution({
       /^\s*package\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;/m,
     )?.[1] ?? "";
   const declaredMainClass = getJavaDeclaredMainClassName(sourceContent);
-  const sourceSignature = await getSourceSignature(entryPath, "java");
-  const artifactDir = useCache
-    ? join(
-        await getCacheBaseDir(cwd, config),
-        buildCacheKey({
-          entryPath,
-          sourceSignature,
-          compileCommand: config.javaCompiler,
-        }),
-      )
-    : await mkdtemp(join(tmpdir(), "exvex-java-"));
-  const sourceFiles = await getCompilationSourceFiles(entryPath, "java");
   const mainClass = declaredMainClass ?? basename(entryPath, ".java");
   const runtimeMainClass = packageName
     ? `${packageName}.${mainClass}`
     : mainClass;
   const classPathSegments = runtimeMainClass.split(".");
-  const mainClassFile = join(artifactDir, ...classPathSegments) + ".class";
 
-  if (!useCache || !(await pathExists(mainClassFile))) {
-    await mkdir(artifactDir, { recursive: true });
-    const compileInput = sourceFiles.some((file) => !file.endsWith(".java"))
-      ? await stageMultiFileSourcesWithExtension({
-          entryPath,
-          sourceFiles,
-          artifactDir,
-          requiredExtension: ".java",
-          resolveExtensionlessTargetBaseName: (_sourceFile, sourceText) =>
-            getJavaDeclaredMainClassName(sourceText),
-        })
-      : null;
-    const compileSourceFiles = compileInput?.stagedSourceFiles ?? sourceFiles;
-    const compileCwd = compileInput?.stagedSourceDir ?? cwd;
+  const { directory, cleanupPath } = await buildArtifact({
+    label: "java",
+    language: "java",
+    entryPath,
+    compileParts,
+    compileCommand: config.javaCompiler,
+    config,
+    cwd,
+    useCache,
+    getArtifactPath: (buildDirectory) =>
+      `${join(buildDirectory, ...classPathSegments)}.class`,
+    compile: async (buildDirectory) => {
+      const sourceFiles = await getCompilationSourceFiles(entryPath, "java");
+      const compileInput = sourceFiles.some((file) => !file.endsWith(".java"))
+        ? await stageMultiFileSourcesWithExtension({
+            entryPath,
+            sourceFiles,
+            artifactDir: buildDirectory,
+            requiredExtension: ".java",
+            resolveExtensionlessTargetBaseName: (_sourceFile, sourceText) =>
+              getJavaDeclaredMainClassName(sourceText),
+          })
+        : null;
+      const compileArgs = [
+        ...compileParts.slice(1),
+        "-d",
+        buildDirectory,
+        ...(compileInput?.stagedSourceFiles ?? sourceFiles),
+      ];
 
-    const compileArgs = [
-      ...compileParts.slice(1),
-      "-d",
-      artifactDir,
-      ...compileSourceFiles,
-    ];
-    let compileResult: ProcessRunResult;
-    try {
-      compileResult = await runProcess({
-        command: compileParts[0],
-        args: compileArgs,
-        cwd: compileCwd,
-        timeoutMs: compileTimeoutMs,
-      });
-    } finally {
-      if (compileInput) {
-        await rm(compileInput.stagedSourceDir, {
-          recursive: true,
-          force: true,
-        });
+      try {
+        return {
+          command: [compileParts[0]!, ...compileArgs],
+          result: await runProcess({
+            command: compileParts[0]!,
+            args: compileArgs,
+            cwd: compileInput?.stagedSourceDir ?? cwd,
+            timeoutMs: compileTimeoutMs,
+          }),
+        };
+      } finally {
+        if (compileInput) {
+          await rm(compileInput.stagedSourceDir, {
+            recursive: true,
+            force: true,
+          });
+        }
       }
-    }
-
-    if (compileResult.timedOut || compileResult.exitCode !== 0) {
-      await cleanupTempArtifacts(
-        artifactDir,
-        useCache,
-        config.retainTempArtifactsOnFailure,
-      );
-      throw new Error(
-        getProcessFailureMessage(
-          "Compilation (java)",
-          [compileParts[0], ...compileArgs],
-          compileResult,
-        ),
-      );
-    }
-  }
+    },
+  });
 
   return {
-    command: [...runtimeParts, "-cp", artifactDir, runtimeMainClass],
-    artifactPath: artifactDir,
-    cleanupPath: useCache ? undefined : artifactDir,
+    command: [...runtimeParts, "-cp", directory, runtimeMainClass],
+    artifactPath: directory,
+    cleanupPath,
   };
 }
 
@@ -1588,71 +1305,178 @@ async function resolveEntryFileWithLanguage(
   );
 }
 
-export async function runFile(request: RunRequest): Promise<RunResult> {
-  const cwd = resolve(request.cwd ?? process.cwd());
-  const config = await loadConfig(cwd);
-  const { path: entryPath, language } = await resolveEntryFileWithLanguage(
+interface PreparedProgram {
+  entryPath: string;
+  language: SupportedLanguage;
+  execution: PreparedExecution;
+  cwd: string;
+  timeoutMs: number;
+}
+
+interface ProgramInput {
+  inputText?: string;
+  stdin?: RunRequest["stdin"];
+  stdout?: RunRequest["stdout"];
+  stderr?: RunRequest["stderr"];
+  abortSignal?: AbortSignal;
+}
+
+async function runPreparedProgram(
+  { entryPath, language, execution, cwd, timeoutMs }: PreparedProgram,
+  { inputText, stdin, stdout, stderr, abortSignal }: ProgramInput,
+): Promise<RunResult> {
+  const result = await runProcess({
+    command: execution.command[0]!,
+    args: execution.command.slice(1),
     cwd,
-    request.entryFile,
-  );
-  const timeoutMs = request.timeoutMs ?? config.timeout;
-  ensureNonNegativeInteger(timeoutMs, "timeoutMs");
-  const useCache = request.useCache ?? true;
-  const execution = await prepareExecution({
-    entryPath,
+    timeoutMs,
+    env: getRuntimeEnvironment(),
+    envPathPrepend: execution.envPathPrepend,
+    inputText,
+    inputStream: inputText === undefined ? stdin : null,
+    stdoutStream: stdout,
+    stderrStream: stderr,
+    abortSignal,
+  });
+
+  return {
+    entryFile: entryPath,
     language,
+    command: execution.command,
+    exitCode: result.exitCode,
+    ...(result.signal ? { signal: result.signal } : {}),
+    stdout: result.stdout,
+    stderr: result.stderr,
+    durationMs: result.durationMs,
+    timeoutMs,
+    timedOut: result.timedOut,
+    ...(result.outputLimitExceeded ? { outputLimitExceeded: true } : {}),
+    artifactPath: execution.artifactPath,
+  };
+}
+
+interface ProgramSettings {
+  config: ResolvedExvexConfig;
+  cwd: string;
+  timeoutMs: number;
+  useCache: boolean;
+}
+
+interface Program {
+  run: (input: ProgramInput) => Promise<RunResult>;
+  release: () => Promise<void>;
+}
+
+async function openProgram(
+  entry: { path: string; language: SupportedLanguage },
+  { config, cwd, timeoutMs, useCache }: ProgramSettings,
+): Promise<Program> {
+  const execution = await prepareExecution({
+    entryPath: entry.path,
+    language: entry.language,
     config,
     cwd,
     timeoutMs,
     useCache,
   });
-  let runtimeResult: ProcessRunResult | undefined;
-  try {
-    let inputText: string | undefined = request.inputText;
+  let hasFailed = false;
 
-    if (inputText === undefined && request.inputFile) {
-      const resolvedInputFile = resolveFrom(cwd, request.inputFile);
-      await ensureFileExists(resolvedInputFile, "Input file");
-      inputText = await readFile(resolvedInputFile, "utf8");
-    }
-    runtimeResult = await runProcess({
-      command: execution.command[0],
-      args: execution.command.slice(1),
-      cwd,
-      timeoutMs,
-      env: getRuntimeEnvironment(),
-      envPathPrepend: execution.envPathPrepend,
-      inputText,
-      inputStream: inputText === undefined ? request.stdin : null,
-      stdoutStream: request.stdout,
-      stderrStream: request.stderr,
-    });
+  return {
+    run: async (input) => {
+      try {
+        const result = await runPreparedProgram(
+          {
+            entryPath: entry.path,
+            language: entry.language,
+            execution,
+            cwd,
+            timeoutMs,
+          },
+          input,
+        );
+        hasFailed ||=
+          !input.abortSignal?.aborted &&
+          (result.timedOut || result.exitCode !== 0);
+        return result;
+      } catch (error) {
+        hasFailed = true;
+        throw error;
+      }
+    },
+    release: async () => {
+      if (!execution.cleanupPath) {
+        return;
+      }
 
-    return {
-      entryFile: entryPath,
-      language,
-      command: execution.command,
-      exitCode: runtimeResult.exitCode,
-      stdout: runtimeResult.stdout,
-      stderr: runtimeResult.stderr,
-      durationMs: runtimeResult.durationMs,
-      timeoutMs,
-      timedOut: runtimeResult.timedOut,
-      artifactPath: execution.artifactPath,
-    };
-  } finally {
-    if (execution.cleanupPath) {
-      const retainArtifacts = runtimeResult
-        ? runtimeResult.timedOut || runtimeResult.exitCode !== 0
-          ? config.retainTempArtifactsOnFailure
-          : config.retainTempArtifactsOnSuccess
-        : config.retainTempArtifactsOnFailure;
-      await cleanupTempArtifacts(
+      await removeTemporaryBuild(
         execution.cleanupPath,
-        useCache,
-        retainArtifacts,
+        hasFailed
+          ? config.retainTempArtifactsOnFailure
+          : config.retainTempArtifactsOnSuccess,
       );
-    }
+    },
+  };
+}
+
+async function openPrograms(
+  entries: { path: string; language: SupportedLanguage }[],
+  settings: ProgramSettings,
+  jobs: number,
+) {
+  const opened: Program[] = [];
+
+  try {
+    return await mapInParallel(entries, jobs, async (entry) => {
+      const program = await openProgram(entry, settings);
+      opened.push(program);
+      return program;
+    });
+  } catch (error) {
+    await Promise.all(opened.map((program) => program.release()));
+    throw error;
+  }
+}
+
+function describeProgramFailure(result: RunResult) {
+  if (result.outputLimitExceeded) {
+    return `printed more than ${MAX_OUTPUT_BYTES / 1024 / 1024} MB and was stopped`;
+  }
+
+  return result.signal
+    ? `crashed: ${describeExitCode(result.exitCode, result.signal)}`
+    : `exited with code ${result.exitCode}`;
+}
+
+export async function runFile(request: RunRequest): Promise<RunResult> {
+  const cwd = resolve(request.cwd ?? process.cwd());
+  const config = await loadConfig(cwd);
+  const entry = await resolveEntryFileWithLanguage(cwd, request.entryFile);
+  const timeoutMs = request.timeoutMs ?? config.timeout;
+  ensureNonNegativeInteger(timeoutMs, "timeoutMs");
+  let inputText = request.inputText;
+
+  if (inputText === undefined && request.inputFile) {
+    const resolvedInputFile = resolveFrom(cwd, request.inputFile);
+    await ensureFileExists(resolvedInputFile, "Input file");
+    inputText = await readFile(resolvedInputFile, "utf8");
+  }
+
+  const program = await openProgram(entry, {
+    config,
+    cwd,
+    timeoutMs,
+    useCache: request.useCache ?? true,
+  });
+
+  try {
+    return await program.run({
+      inputText,
+      stdin: request.stdin,
+      stdout: request.stdout,
+      stderr: request.stderr,
+    });
+  } finally {
+    await program.release();
   }
 }
 
@@ -1774,6 +1598,70 @@ export async function discoverJudgeCases({
   return cases.flat();
 }
 
+function judgeResult(judgeCase: JudgeCase, runResult: RunResult) {
+  const { outputText: expected = "" } = judgeCase;
+  const passed =
+    !runResult.timedOut &&
+    runResult.exitCode === 0 &&
+    isSameOutput(expected, runResult.stdout);
+  let diff: string | undefined;
+
+  if (runResult.timedOut) {
+    diff = `Timed out after ${runResult.timeoutMs}ms.`;
+  } else if (runResult.outputLimitExceeded) {
+    diff = `Program ${describeProgramFailure(runResult)}.`;
+  } else if (runResult.exitCode !== 0) {
+    diff = `Program failed: ${describeExitCode(runResult.exitCode, runResult.signal)}.`;
+  } else if (!passed) {
+    diff = describeFirstDifference(expected, runResult.stdout);
+  }
+
+  return {
+    ...judgeCase,
+    passed,
+    expected,
+    actual: runResult.stdout,
+    durationMs: runResult.durationMs,
+    diff,
+    runResult,
+  };
+}
+
+async function confirmFailures(
+  results: JudgeCaseResult[],
+  judge: (judgeCase: JudgeCase) => Promise<JudgeCaseResult>,
+) {
+  const confirmedKinds = new Set<boolean>();
+  let isUnreliable = false;
+
+  for (const [index, result] of results.entries()) {
+    const { timedOut } = result.runResult;
+
+    if (result.passed || (confirmedKinds.has(timedOut) && !isUnreliable)) {
+      continue;
+    }
+
+    const repeated = await judge(result);
+
+    if (repeated.diff === result.diff) {
+      confirmedKinds.add(timedOut);
+      continue;
+    }
+
+    results[index] = repeated;
+
+    if (!isUnreliable) {
+      isUnreliable = true;
+
+      for (let earlier = 0; earlier < index; earlier += 1) {
+        if (!results[earlier]!.passed) {
+          results[earlier] = await judge(results[earlier]!);
+        }
+      }
+    }
+  }
+}
+
 export async function runJudge({
   entryFile,
   cwd,
@@ -1781,6 +1669,7 @@ export async function runJudge({
   outputDir,
   timeoutMs,
   useCache = true,
+  jobs = getDefaultJobs(),
 }: {
   entryFile?: string;
   cwd?: string;
@@ -1788,13 +1677,16 @@ export async function runJudge({
   outputDir?: string;
   timeoutMs?: number;
   useCache?: boolean;
+  jobs?: number;
 }): Promise<JudgeSummary> {
+  ensurePositiveInteger(jobs, "jobs");
   const workingDirectory = resolve(cwd ?? process.cwd());
   const config = await loadConfig(workingDirectory);
   if (timeoutMs !== undefined) {
     ensureNonNegativeInteger(timeoutMs, "timeoutMs");
   }
-  const resolvedEntryFile = await resolveEntryFile(workingDirectory, entryFile);
+  const entry = await resolveEntryFileWithLanguage(workingDirectory, entryFile);
+  const resolvedEntryFile = entry.path;
   const entryDirectory = dirname(resolvedEntryFile);
   const defaultInputPath =
     config.inputDir === "input"
@@ -1843,44 +1735,34 @@ export async function runJudge({
     inputDir: resolvedInputDir,
     outputDir: resolvedOutputDir,
   });
-  const results: JudgeCaseResult[] = [];
+  const program = await openProgram(entry, {
+    config,
+    cwd: workingDirectory,
+    timeoutMs: timeoutMs ?? config.timeout,
+    useCache,
+  });
+  let results: JudgeCaseResult[];
 
-  for (const judgeCase of cases) {
-    const expected =
-      judgeCase.outputText ?? (await readFile(judgeCase.outputPath, "utf8"));
-    const runResult = await runFile({
-      entryFile: resolvedEntryFile,
-      cwd: workingDirectory,
-      inputFile:
-        judgeCase.inputText === undefined ? judgeCase.inputPath : undefined,
-      inputText: judgeCase.inputText,
-      timeoutMs,
-      useCache,
-    });
+  try {
+    const judge = async ({
+      name,
+      inputPath,
+      outputPath,
+      inputText,
+      outputText,
+    }: JudgeCase): Promise<JudgeCaseResult> =>
+      judgeResult(
+        { name, inputPath, outputPath, inputText, outputText },
+        await program.run({ inputText: inputText ?? "" }),
+      );
 
-    const passed =
-      !runResult.timedOut &&
-      runResult.exitCode === 0 &&
-      normalizeOutput(expected) === normalizeOutput(runResult.stdout);
-    let diff: string | undefined;
+    results = await mapInParallel(cases, jobs, judge);
 
-    if (runResult.timedOut) {
-      diff = `Timed out after ${runResult.timeoutMs}ms.`;
-    } else if (runResult.exitCode !== 0) {
-      diff = `Program failed: ${describeExitCode(runResult.exitCode)}.`;
-    } else if (!passed) {
-      diff = describeFirstDifference(expected, runResult.stdout);
+    if (jobs > 1 && results.length > 1) {
+      await confirmFailures(results, judge);
     }
-
-    results.push({
-      ...judgeCase,
-      passed,
-      expected,
-      actual: runResult.stdout,
-      durationMs: runResult.durationMs,
-      diff,
-      runResult,
-    });
+  } finally {
+    await program.release();
   }
 
   const passed = results.filter((result) => result.passed).length;
@@ -1945,6 +1827,83 @@ export async function writeStressArtifacts({
   };
 }
 
+interface ComparedRuns {
+  solutionResult: RunResult;
+  bruteResult: RunResult;
+}
+
+interface StressRound {
+  iteration: number;
+  generatorResult: RunResult;
+  comparison?: Promise<ComparedRuns>;
+  abortController?: AbortController;
+}
+
+type StressFailure = Pick<StressArtifactMetadata, "failureReason" | "message">;
+
+function describeGeneratorFailure(result: RunResult): StressFailure | null {
+  if (result.timedOut) {
+    return {
+      failureReason: "timeout",
+      message: `Generator timed out after ${result.timeoutMs}ms.`,
+    };
+  }
+
+  if (result.exitCode !== 0) {
+    return {
+      failureReason: "generator-error",
+      message: `Generator ${describeProgramFailure(result)}.`,
+    };
+  }
+
+  return null;
+}
+
+function describeStressFailure({
+  solutionResult,
+  bruteResult,
+}: ComparedRuns): StressFailure | null {
+  if (solutionResult.timedOut || bruteResult.timedOut) {
+    const subject =
+      solutionResult.timedOut && bruteResult.timedOut
+        ? "Solution and brute-force programs"
+        : solutionResult.timedOut
+          ? "Solution"
+          : "Brute-force program";
+
+    return {
+      failureReason: "timeout",
+      message: `${subject} timed out after ${solutionResult.timeoutMs}ms.`,
+    };
+  }
+
+  if (solutionResult.exitCode !== 0) {
+    return {
+      failureReason: "solution-error",
+      message: `Solution ${describeProgramFailure(solutionResult)}.`,
+    };
+  }
+
+  if (bruteResult.exitCode !== 0) {
+    return {
+      failureReason: "brute-error",
+      message: `Brute-force program ${describeProgramFailure(bruteResult)}.`,
+    };
+  }
+
+  if (!isSameOutput(solutionResult.stdout, bruteResult.stdout)) {
+    return {
+      failureReason: "mismatch",
+      message: describeFirstDifference(
+        bruteResult.stdout,
+        solutionResult.stdout,
+      ),
+    };
+  }
+
+  return null;
+}
+
 export async function runStress(
   request: StressRequest,
 ): Promise<StressSummary> {
@@ -1955,227 +1914,227 @@ export async function runStress(
   ensurePositiveInteger(iterations, "iterations");
   ensureNonNegativeInteger(timeoutMs, "timeoutMs");
   const useCache = request.useCache ?? true;
-  const solutionFile = await resolveEntryFile(cwd, request.solutionFile);
-  const bruteFile = await resolveEntryFile(cwd, request.bruteFile);
-  const generatorFile = await resolveEntryFile(cwd, request.generatorFile);
+  const solution = await resolveEntryFileWithLanguage(
+    cwd,
+    request.solutionFile,
+  );
+  const brute = await resolveEntryFileWithLanguage(cwd, request.bruteFile);
+  const generator = await resolveEntryFileWithLanguage(
+    cwd,
+    request.generatorFile,
+  );
+  const jobs = request.jobs ?? getDefaultJobs();
+  ensurePositiveInteger(jobs, "jobs");
+  const settings = { config, cwd, timeoutMs, useCache };
 
-  for (let iteration = 1; iteration <= iterations; iteration += 1) {
-    const generatorResult = await runFile({
-      entryFile: generatorFile,
+  const fail = async ({
+    failureReason,
+    iteration,
+    message,
+    generatorResult,
+    solutionResult,
+    bruteResult,
+  }: {
+    failureReason: StressArtifactMetadata["failureReason"];
+    iteration: number;
+    message: string;
+    generatorResult: RunResult;
+    solutionResult?: RunResult;
+    bruteResult?: RunResult;
+  }): Promise<StressSummary> => {
+    const artifacts = await writeStressArtifacts({
       cwd,
-      timeoutMs,
-      useCache,
+      inputText: generatorResult.stdout,
+      solutionOutput: solutionResult?.stdout ?? "",
+      bruteOutput: bruteResult?.stdout ?? "",
+      artifactMode: config.stressArtifactMode,
+      metadata: { failureReason, failingIteration: iteration, message },
     });
 
-    if (generatorResult.timedOut) {
-      const message = `Generator timed out after ${timeoutMs}ms.`;
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText: generatorResult.stdout,
-        solutionOutput: "",
-        bruteOutput: "",
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "timeout",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "timeout",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-      };
-    }
-
-    if (generatorResult.exitCode !== 0) {
-      const message = `Generator exited with code ${generatorResult.exitCode}.`;
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText: generatorResult.stdout,
-        solutionOutput: "",
-        bruteOutput: "",
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "generator-error",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "generator-error",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-      };
-    }
-
-    const inputText = generatorResult.stdout;
-    const solutionResult = await runFile({
-      entryFile: solutionFile,
-      cwd,
-      inputText,
-      timeoutMs,
-      useCache,
-    });
-    const bruteResult = await runFile({
-      entryFile: bruteFile,
-      cwd,
-      inputText,
-      timeoutMs,
-      useCache,
-    });
-
-    if (solutionResult.timedOut || bruteResult.timedOut) {
-      const message =
-        solutionResult.timedOut && bruteResult.timedOut
-          ? `Solution and brute-force programs timed out after ${timeoutMs}ms.`
-          : solutionResult.timedOut
-            ? `Solution timed out after ${timeoutMs}ms.`
-            : `Brute-force program timed out after ${timeoutMs}ms.`;
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText,
-        solutionOutput: solutionResult.stdout,
-        bruteOutput: bruteResult.stdout,
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "timeout",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "timeout",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-        solutionResult,
-        bruteResult,
-      };
-    }
-
-    if (solutionResult.exitCode !== 0) {
-      const message = `Solution exited with code ${solutionResult.exitCode}.`;
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText,
-        solutionOutput: solutionResult.stdout,
-        bruteOutput: bruteResult.stdout,
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "solution-error",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "solution-error",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-        solutionResult,
-        bruteResult,
-      };
-    }
-
-    if (bruteResult.exitCode !== 0) {
-      const message = `Brute-force program exited with code ${bruteResult.exitCode}.`;
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText,
-        solutionOutput: solutionResult.stdout,
-        bruteOutput: bruteResult.stdout,
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "brute-error",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "brute-error",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-        solutionResult,
-        bruteResult,
-      };
-    }
-
-    if (
-      normalizeOutput(solutionResult.stdout) !==
-      normalizeOutput(bruteResult.stdout)
-    ) {
-      const message = describeFirstDifference(
-        bruteResult.stdout,
-        solutionResult.stdout,
-      );
-      const artifacts = await writeStressArtifacts({
-        cwd,
-        inputText,
-        solutionOutput: solutionResult.stdout,
-        bruteOutput: bruteResult.stdout,
-        artifactMode: config.stressArtifactMode,
-        metadata: {
-          failureReason: "mismatch",
-          failingIteration: iteration,
-          message,
-        },
-      });
-
-      return {
-        totalIterations: iterations,
-        completedIterations: iteration - 1,
-        success: false,
-        failureReason: "mismatch",
-        failingIteration: iteration,
-        message,
-        artifactDir: artifacts.artifactDir,
-        artifactMetadataPath: artifacts.artifactMetadataPath,
-        generatorResult,
-        solutionResult,
-        bruteResult,
-      };
-    }
-  }
-
-  return {
-    totalIterations: iterations,
-    completedIterations: iterations,
-    success: true,
+    return {
+      totalIterations: iterations,
+      completedIterations: iteration - 1,
+      success: false,
+      failureReason,
+      failingIteration: iteration,
+      message,
+      artifactDir: artifacts.artifactDir,
+      artifactMetadataPath: artifacts.artifactMetadataPath,
+      generatorResult,
+      ...(solutionResult ? { solutionResult } : {}),
+      ...(bruteResult ? { bruteResult } : {}),
+    };
   };
+
+  const programs = await openPrograms(
+    [generator, solution, brute],
+    settings,
+    jobs,
+  );
+  const [generatorProgram, solutionProgram, bruteProgram] = programs as [
+    Program,
+    Program,
+    Program,
+  ];
+
+  const compare = async (
+    inputText: string,
+    abortSignal?: AbortSignal,
+  ): Promise<ComparedRuns> => {
+    const solutionResult = await solutionProgram.run({
+      inputText,
+      abortSignal,
+    });
+
+    if (abortSignal?.aborted) {
+      return { solutionResult, bruteResult: solutionResult };
+    }
+
+    return {
+      solutionResult,
+      bruteResult: await bruteProgram.run({ inputText, abortSignal }),
+    };
+  };
+
+  let currentJobs = jobs;
+  let generatedCount = 0;
+  let hasGeneratorStopped = false;
+  let generating: Promise<void> | undefined;
+  let generatorError: { reason: unknown } | undefined;
+  const generatorAbort = new AbortController();
+  const rounds: StressRound[] = [];
+
+  const startComparing = (round: StressRound) => {
+    round.abortController = new AbortController();
+    round.comparison = compare(
+      round.generatorResult.stdout,
+      round.abortController.signal,
+    );
+    round.comparison.catch(() => undefined);
+    return round.comparison;
+  };
+
+  const stopComparing = async () => {
+    const running = rounds.map((round) => round.comparison);
+    rounds.forEach((round) => {
+      round.abortController?.abort();
+      round.comparison = undefined;
+    });
+    await Promise.allSettled(running);
+  };
+
+  const generateRound = async () => {
+    const iteration = generatedCount + 1;
+    generatedCount = iteration;
+    const generatorResult = await generatorProgram.run({
+      abortSignal: generatorAbort.signal,
+    });
+    const round: StressRound = { iteration, generatorResult };
+    rounds.push(round);
+
+    if (describeGeneratorFailure(generatorResult)) {
+      hasGeneratorStopped = true;
+    } else if (currentJobs > 1) {
+      startComparing(round);
+    }
+  };
+
+  const generateAhead = (limit: number) => {
+    if (
+      generating ||
+      hasGeneratorStopped ||
+      generatorAbort.signal.aborted ||
+      rounds.length >= limit ||
+      generatedCount >= iterations
+    ) {
+      return;
+    }
+
+    generating = generateRound()
+      .catch((reason: unknown) => {
+        hasGeneratorStopped = true;
+        generatorError = { reason };
+      })
+      .then(() => {
+        generating = undefined;
+
+        if (currentJobs > 1) {
+          generateAhead(currentJobs - 1);
+        }
+      });
+  };
+
+  const takeRound = async () => {
+    generateAhead(currentJobs);
+
+    while (rounds.length === 0) {
+      if (!generating) {
+        if (generatorError) {
+          throw generatorError.reason;
+        }
+        return undefined;
+      }
+
+      await generating;
+    }
+
+    const round = rounds.shift();
+
+    if (currentJobs > 1) {
+      generateAhead(currentJobs - 1);
+    }
+
+    return round;
+  };
+
+  try {
+    for (
+      let round = await takeRound();
+      round !== undefined;
+      round = await takeRound()
+    ) {
+      const { iteration } = round;
+      let generatorFailure = describeGeneratorFailure(round.generatorResult);
+
+      if (round.generatorResult.timedOut && currentJobs > 1) {
+        round.generatorResult = await generatorProgram.run({});
+        generatorFailure = describeGeneratorFailure(round.generatorResult);
+        currentJobs = 1;
+        hasGeneratorStopped = false;
+      }
+
+      const { generatorResult } = round;
+
+      if (generatorFailure) {
+        return await fail({ ...generatorFailure, iteration, generatorResult });
+      }
+
+      let runs = await (round.comparison ?? startComparing(round));
+      let failure = describeStressFailure(runs);
+
+      if (failure && currentJobs > 1) {
+        currentJobs = 1;
+        await stopComparing();
+        runs = await compare(generatorResult.stdout);
+        failure = describeStressFailure(runs);
+      }
+
+      if (failure) {
+        return await fail({ ...failure, iteration, generatorResult, ...runs });
+      }
+    }
+
+    return {
+      totalIterations: iterations,
+      completedIterations: iterations,
+      success: true,
+    };
+  } finally {
+    generatorAbort.abort();
+    await generating;
+    await stopComparing();
+    await Promise.all(programs.map((program) => program.release()));
+  }
 }
 
 export { formatDurationMs, normalizeOutput };

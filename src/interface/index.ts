@@ -73,11 +73,13 @@ export interface RunResult {
   language: SupportedLanguage;
   command: string[];
   exitCode: number | null;
+  signal?: NodeJS.Signals;
   stdout: string;
   stderr: string;
   durationMs: number;
   timeoutMs: number;
   timedOut: boolean;
+  outputLimitExceeded?: boolean;
   artifactPath?: string;
 }
 
@@ -112,6 +114,7 @@ export interface StressRequest {
   generatorFile: string;
   cwd?: string;
   iterations?: number;
+  jobs?: number;
   timeoutMs?: number;
   useCache?: boolean;
 }

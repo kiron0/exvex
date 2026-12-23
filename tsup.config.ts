@@ -7,7 +7,7 @@ export default defineConfig([
     dts: false,
     clean: true,
     bundle: true,
-    splitting: false,
+    splitting: true,
     sourcemap: false,
     banner: {
       js: "#!/usr/bin/env node",

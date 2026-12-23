@@ -342,6 +342,10 @@ export function normalizeOutput(output: string) {
   return output.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trimEnd();
 }
 
+export function isSameOutput(left: string, right: string) {
+  return left === right || normalizeOutput(left) === normalizeOutput(right);
+}
+
 export function sortCaseNames(names: string[]) {
   return [...names].sort((left, right) =>
     left.localeCompare(right, undefined, {
@@ -366,7 +370,25 @@ const WINDOWS_STATUS_DESCRIPTIONS: Record<number, string> = {
   0xc00000fd: "stack overflow",
 };
 
-export function describeExitCode(exitCode: number | null) {
+const SIGNAL_DESCRIPTIONS: Partial<Record<NodeJS.Signals, string>> = {
+  SIGABRT: "aborted",
+  SIGBUS: "bus error",
+  SIGFPE: "arithmetic error, such as division by zero",
+  SIGILL: "illegal instruction",
+  SIGKILL: "killed",
+  SIGSEGV: "segmentation fault",
+  SIGTRAP: "trap, such as undefined behavior",
+};
+
+export function describeExitCode(
+  exitCode: number | null,
+  signal?: NodeJS.Signals | null,
+) {
+  if (signal) {
+    const description = SIGNAL_DESCRIPTIONS[signal];
+    return description ? `${description} (${signal})` : signal;
+  }
+
   if (exitCode === null) {
     return "unknown exit";
   }

@@ -21,7 +21,15 @@ export function formatTestCommand(
   inputDir?: string,
   outputDir?: string,
 ) {
-  const args = ["npx", "exvex@latest", "test"];
+  return `npx exvex@latest ${formatTestArgs(entryFile, inputDir, outputDir)}`;
+}
+
+export function formatTestArgs(
+  entryFile: string,
+  inputDir?: string,
+  outputDir?: string,
+) {
+  const args = ["test"];
 
   if (inputDir && inputDir !== "input" && inputDir !== "input.txt") {
     args.push(`--input-dir=${formatArg(inputDir)}`);

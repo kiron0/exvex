@@ -1216,7 +1216,7 @@ describe("runCli", () => {
       "FAIL Stress test stopped at iteration 5.",
     );
     expect(logger.log).toHaveBeenCalledWith(
-      `  Artifacts: ${STRESS_ARTIFACT_DIR}`,
+      `  Artifacts: ${join(".exvex", "stress")}`,
     );
   });
 
@@ -1649,7 +1649,7 @@ describe("initProject", () => {
       expect(readFileSync(join(cwd, "input.txt"), "utf8")).toBe("");
       expect(readFileSync(join(cwd, "output.txt"), "utf8")).toBe("");
       expect(readFileSync(join(cwd, "test"), "utf8")).toBe(
-        '#!/bin/sh\nexec npx exvex@latest test main.cpp "$@"\n',
+        '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nif command -v exvex >/dev/null 2>&1; then exec exvex test main.cpp "$@"; fi\nexec npx exvex@latest test main.cpp "$@"\n',
       );
       if (process.platform !== "win32") {
         expect(statSync(join(cwd, "test")).mode & 0o111).not.toBe(0);

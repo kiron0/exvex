@@ -6,6 +6,8 @@ export default defineConfig({
     include: [
       "tests/cli.test.ts",
       "tests/lib.test.ts",
+      "tests/parallel.test.ts",
+      "tests/robustness.test.ts",
       "tests/split-command-portability.test.ts",
       "tests/utils.test.ts",
     ],

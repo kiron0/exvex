@@ -1,6 +1,6 @@
 {
   "name": "exvex",
-  "description": "Run, judge, and stress-test competitive programming solutions from one CLI.",
+  "description": "Run, judge and stress-test competitive programming solutions, and find the test that breaks them.",
   "version": "0.1.6",
   "type": "module",
   "bin": {
@@ -34,7 +34,7 @@
     "tsup": "^8.5.1",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.59.0",
-    "vitest": "^4.1.5"
+    "vitest": "^4.1.12"
   },
   "keywords": [
     "cli",
@@ -58,7 +58,7 @@
     "url": "https://github.com/kiron0/exvex/issues"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20.12"
   },
   "files": [
     "dist",
