@@ -340,6 +340,45 @@ describe("builds", () => {
   });
 });
 
+function hasCompiler() {
+  try {
+    execFileSync("g++", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe.skipIf(!hasCompiler())("C++ starter files", () => {
+  const everything = "#include <bits/stdc++.h>\nusing namespace std;\n";
+
+  it("runs the file that init creates", async () => {
+    const cwd = await createWorkspace({});
+    await initProject({ cwd, language: "cpp", preset: "test" });
+
+    const result = await runFile({ cwd, entryFile: "main.cpp", inputText: "" });
+
+    expect(result.exitCode).toBe(0);
+  }, 90000);
+
+  it("still reports mistakes and keeps -D definitions", async () => {
+    const cwd = await createWorkspace({
+      "main.cpp": `${everything}int main() { map<int, int> m; m[1] = 2;\n#ifdef DEBUG\ncout << m[1] << VALUE;\n#endif\n}`,
+      "bad.cpp": `${everything}int main() { return missing; }`,
+      "exvex.config.json": JSON.stringify({
+        cpp: "g++ -O2 -std=c++17 -DVALUE=7",
+      }),
+    });
+
+    const result = await runFile({ cwd, entryFile: "main.cpp", inputText: "" });
+
+    expect(result.stdout).toBe("27");
+    await expect(runFile({ cwd, entryFile: "bad.cpp" })).rejects.toThrow(
+      "missing",
+    );
+  }, 90000);
+});
+
 describe("workspace", () => {
   it("ignores text files when it looks for the solution", async () => {
     const cwd = await createWorkspace({

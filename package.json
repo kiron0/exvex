@@ -1,6 +1,6 @@
 {
   "name": "exvex",
-  "description": "Run, judge and stress-test competitive programming solutions, and find the test that breaks them.",
+  "description": "Find the test that breaks your code. Run, judge and stress-test competitive programming solutions, with compilers installed for you.",
   "version": "0.1.6",
   "type": "module",
   "bin": {
@@ -15,6 +15,7 @@
     "test:build": "jiti scripts/test-build.ts",
     "test:pack": "bun pm pack > .exvex-pack.txt && jiti scripts/test-pack.ts",
     "test:fresh-install": "jiti scripts/test-fresh-install.ts",
+    "test:toolchains": "jiti scripts/test-toolchains.ts",
     "test:smoke": "node dist/index.js --help",
     "test:e2e:live": "vitest run tests/live-e2e.test.ts",
     "prepack": "npm run build && npm run check:dist-version",
@@ -45,7 +46,10 @@
     "runner",
     "sample-tests",
     "multi-language",
-    "stress-testing"
+    "stress-testing",
+    "codeforces",
+    "atcoder",
+    "competitive-companion"
   ],
   "author": "Toufiq Hasan Kiron <hello@kiron.dev>",
   "license": "MIT",

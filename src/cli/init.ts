@@ -75,7 +75,7 @@ interface PlannedWorkspace {
   nextCommand: string;
 }
 
-function getDefaultEntryFile(language: InitLanguage) {
+export function getDefaultEntryFile(language: InitLanguage) {
   if (language === "java" || language === "kotlin") {
     return `Main${LANGUAGE_EXTENSION[language]}`;
   }

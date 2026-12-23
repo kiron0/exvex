@@ -14,11 +14,16 @@ import {
 } from "./init";
 import { formatArg } from "./commands";
 import { formatDurationMs, runFile, runJudge, runStress } from "../lib";
+import { MissingToolError } from "../toolchains/resolve";
 import { CONFIG_FILENAME, describeExitCode } from "../utils";
 
 const CANCEL_MESSAGE = "Thanks for using exvex.";
+const MAX_SHOWN_INPUT_LENGTH = 600;
+const MAX_SHOWN_INPUT_LINES = 12;
+const MAX_INSTALL_ROUNDS = 4;
+const MAX_SHOWN_ERROR_LINES = 3;
 
-type PromptModule = typeof ClackPrompts;
+export type PromptModule = typeof ClackPrompts;
 
 type CliLogger = Pick<Console, "error" | "log">;
 
@@ -34,6 +39,7 @@ type ParsedCliArgs =
       help: false;
       json?: boolean;
       command: "run";
+      install?: boolean;
       entryFile: string;
       inputFile?: string;
       timeoutMs?: number;
@@ -43,6 +49,7 @@ type ParsedCliArgs =
       help: false;
       json?: boolean;
       command: "test";
+      install?: boolean;
       entryFile?: string;
       inputDir?: string;
       outputDir?: string;
@@ -54,9 +61,12 @@ type ParsedCliArgs =
       help: false;
       json?: boolean;
       command: "stress";
+      install?: boolean;
       solutionFile: string;
       bruteFile: string;
-      generatorFile: string;
+      generatorFile?: string;
+      recipe?: string;
+      findSmallest?: boolean;
       iterations?: number;
       timeoutMs?: number;
       jobs?: number;
@@ -425,6 +435,21 @@ async function promptForInteractiveArgs(cwd: string): Promise<string[] | null> {
         label: "Initialize workspace",
         hint: "exvex init",
       },
+      {
+        value: "fetch",
+        label: "Fetch a problem from your browser",
+        hint: "exvex fetch",
+      },
+      {
+        value: "watch",
+        label: "Test again whenever a file changes",
+        hint: "exvex watch",
+      },
+      {
+        value: "setup",
+        label: "Install languages",
+        hint: "exvex setup",
+      },
       { value: "help", label: "Show help" },
       { value: "exit", label: "Exit" },
     ],
@@ -441,6 +466,10 @@ async function promptForInteractiveArgs(cwd: string): Promise<string[] | null> {
 
   if (mode === "init") {
     return await promptForInitCommandArgs();
+  }
+
+  if (mode === "fetch" || mode === "watch" || mode === "setup") {
+    return [mode];
   }
 
   const validateInteger =
@@ -777,6 +806,7 @@ function parseRunArgs(args: string[]): ParsedCliArgs {
   let timeoutMs: number | undefined;
   let useCache = true;
   let json = false;
+  let install = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -803,6 +833,11 @@ function parseRunArgs(args: string[]): ParsedCliArgs {
 
     if (arg === "--no-cache") {
       useCache = false;
+      continue;
+    }
+
+    if (arg === "--install") {
+      install = true;
       continue;
     }
 
@@ -854,6 +889,7 @@ function parseRunArgs(args: string[]): ParsedCliArgs {
     inputFile,
     timeoutMs,
     useCache,
+    ...(install ? { install: true } : {}),
     ...(json ? { json: true } : {}),
   };
 }
@@ -866,6 +902,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
   let jobs: number | undefined;
   let useCache = true;
   let json = false;
+  let install = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -889,6 +926,11 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
 
     if (arg === "--no-cache") {
       useCache = false;
+      continue;
+    }
+
+    if (arg === "--install") {
+      install = true;
       continue;
     }
 
@@ -979,6 +1021,7 @@ function parseTestArgs(args: string[]): ParsedCliArgs {
     timeoutMs,
     ...(jobs === undefined ? {} : { jobs }),
     useCache,
+    ...(install ? { install: true } : {}),
     ...(json ? { json: true } : {}),
   };
 }
@@ -990,6 +1033,9 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
   let jobs: number | undefined;
   let useCache = true;
   let json = false;
+  let install = false;
+  let recipe: string | undefined;
+  let findSmallest = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -1001,6 +1047,23 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
 
     if (arg === "--no-cache") {
       useCache = false;
+      continue;
+    }
+
+    if (arg === "--smallest") {
+      findSmallest = true;
+      continue;
+    }
+
+    const recipeOption = parseOptionValue(args, index, "--gen");
+    if (recipeOption) {
+      recipe = recipeOption.value;
+      index = recipeOption.nextIndex;
+      continue;
+    }
+
+    if (arg === "--install") {
+      install = true;
       continue;
     }
 
@@ -1059,7 +1122,13 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
     positionals.push(arg);
   }
 
-  if (positionals.length !== 3) {
+  if (recipe !== undefined && positionals.length !== 2) {
+    throw new Error(
+      "With --gen, stress mode requires exactly two files: <solution> <brute>.",
+    );
+  }
+
+  if (recipe === undefined && positionals.length !== 3) {
     throw new Error(
       "Stress mode requires exactly three files: <solution> <brute> <generator>.",
     );
@@ -1068,13 +1137,15 @@ function parseStressArgs(args: string[]): ParsedCliArgs {
   return {
     help: false,
     command: "stress",
-    solutionFile: positionals[0],
-    bruteFile: positionals[1],
-    generatorFile: positionals[2],
+    solutionFile: positionals[0]!,
+    bruteFile: positionals[1]!,
+    ...(recipe === undefined ? { generatorFile: positionals[2] } : { recipe }),
+    ...(findSmallest ? { findSmallest: true } : {}),
     iterations,
     timeoutMs,
     ...(jobs === undefined ? {} : { jobs }),
     useCache,
+    ...(install ? { install: true } : {}),
     ...(json ? { json: true } : {}),
   };
 }
@@ -1371,25 +1442,37 @@ export function getHelpText() {
 Usage:
   exvex <entry> [--input=FILE] [--timeout=MS] [--no-cache]
   exvex test [entry] [--input-dir=DIR] [--output-dir=DIR] [--timeout=MS] [--jobs=N] [--no-cache]
-  exvex stress <solution> <brute> <generator> [--iterations=N] [--timeout=MS] [--jobs=N] [--no-cache]
+  exvex watch [entry] [--timeout=MS] [--jobs=N]
+  exvex stress <solution> <brute> <generator> [--iterations=N] [--timeout=MS] [--jobs=N] [--smallest] [--no-cache]
+  exvex stress <solution> <brute> --gen=RECIPE
+  exvex fetch [language] [--watch] [--port=N]
   exvex init [language] [path] [--preset=run|test|stress] [--contest] [--vscode] [--gitignore] [--yes] [--force] [--json]
+  exvex setup [language...] [--all] [--yes] [--no-path] [--remove]
+  exvex doctor
   exvex --version
   exvex --help
 
 Commands:
   <entry>          Run a supported source file directly
   test             Run sample tests from input/output paths
+  watch            Run the sample tests again whenever a file changes
   stress           Compare a solution against a brute-force implementation
+  fetch            Save problems sent by the Competitive Companion browser extension
   init             Scaffold a ready-to-use workspace in current dir or target path
+  setup            Install missing languages and add them to your PATH
+  doctor           Show which languages are ready
 
 Options:
   --input=FILE     Feed input from a file in run mode (also: --input FILE)
   --input-dir=DIR  Input path for judge mode (also: --input-dir DIR)
   --output-dir=DIR Output path for judge mode (also: --output-dir DIR)
   --iterations=N   Number of stress iterations (default: 100; also: --iterations N)
+  --gen=RECIPE     Describe stress inputs instead of writing a generator, such as "n=1..8; list(n, 1..100)" or a .gen file
+  --smallest       Keep looking for a shorter failing input (always on with --gen)
   --jobs=N         Programs to run at once in test and stress mode (default: half of the CPU cores)
+  --install        Install a missing language without asking
   --preset=NAME    Init preset: run, test, or stress
-  --json           Print machine-readable JSON summaries for run, test, stress, or init mode
+  --json           Print machine-readable JSON summaries for run, test, stress, init, setup, or doctor
   --timeout=MS     Override execution timeout in milliseconds; use 0 to disable timeout
   [path]           Target directory for init; defaults to current directory
   --entry=FILE     Entry filename for init run/test presets
@@ -1401,7 +1484,12 @@ Options:
   --contest        Init a/, b/, c/ problem folders instead of one workspace
   --vscode         Generate .vscode/tasks.json for scaffolded workflow
   --gitignore      Append .exvex/ to .gitignore during init
-  --yes            Accept init defaults without prompting
+  --yes            Accept init defaults, or install languages, without prompting
+  --all            Install every missing language
+  --no-path        Leave your PATH alone during setup
+  --remove         Remove languages that exvex installed
+  --watch          Start watching the problem as soon as it is fetched
+  --port=N         Port for problems from the browser
   --               Stop option parsing; treat following args as positional values
   --no-cache       Disable compile cache for this invocation (.exvex/cache by default)
   --force          Overwrite init scaffold files if they already exist
@@ -1414,6 +1502,7 @@ Supported extensions:
 Configuration:
   exvex reads exvex.config.json from current working directory when present.
   Default judge paths: input.txt and output.txt. Also supports input/ and output/ directories.
+  Languages installed by exvex live in ~/.exvex, or in EXVEX_HOME when it is set.
 `.trim();
 }
 
@@ -1436,6 +1525,9 @@ function getJsonErrorCode(message: string) {
     message.includes("must be a safe integer") ||
     message.includes("must be at least") ||
     message.includes("requires exactly three files") ||
+    message.includes("requires exactly two files") ||
+    message.startsWith("Invalid input recipe:") ||
+    message.includes("must be at most") ||
     message.includes("An entry file is required.") ||
     message.includes("Unsupported init language:") ||
     message.includes("Invalid init preset:") ||
@@ -1488,6 +1580,8 @@ const SPACE_SEPARATED_VALUE_OPTIONS = new Set([
   "--output-dir",
   "--iterations",
   "--jobs",
+  "--gen",
+  "--port",
   "--preset",
   "--entry",
   "--solution",
@@ -1546,6 +1640,14 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
   return parseRunArgs(args);
 }
 
+function getLastLines(text: string) {
+  return text
+    .trimEnd()
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .slice(-MAX_SHOWN_ERROR_LINES);
+}
+
 function logJudgeSummary(
   summary: JudgeSummary,
   logger: CliLogger,
@@ -1564,6 +1666,12 @@ function logJudgeSummary(
 
     if (!result.passed && result.diff) {
       logger.log(`  ${result.diff}`);
+    }
+
+    if (!result.passed && result.runResult.exitCode !== 0) {
+      getLastLines(result.runResult.stderr).forEach((line) =>
+        logger.log(`    ${line}`),
+      );
     }
   }
 
@@ -1593,11 +1701,36 @@ function logStressSummary(
     logger.log(`  ${summary.message}`);
   }
 
+  logFailingInput(summary, logger);
+
   if (summary.artifactDir) {
     logger.log(
       `  Artifacts: ${relative(cwd, summary.artifactDir) || summary.artifactDir}`,
     );
   }
+}
+
+function logFailingInput(
+  { failingInput = "", comparedFailures = 1 }: StressSummary,
+  logger: CliLogger,
+) {
+  const input = failingInput.trimEnd();
+  const lines = input.split("\n");
+
+  if (
+    input === "" ||
+    input.length > MAX_SHOWN_INPUT_LENGTH ||
+    lines.length > MAX_SHOWN_INPUT_LINES
+  ) {
+    return;
+  }
+
+  logger.log(
+    comparedFailures > 1
+      ? `  Smallest of ${comparedFailures} failing inputs:`
+      : "  Failing input:",
+  );
+  lines.forEach((line) => logger.log(`    ${line}`));
 }
 
 function logRunFailure(
@@ -1648,6 +1781,91 @@ function logInitSummary(
   logger.log(`  ${summary.nextCommand}`);
 }
 
+async function runToolCommand(
+  [command, ...args]: string[],
+  dependencies: CliDependencies,
+  canPrompt: boolean,
+): Promise<number | undefined> {
+  if (hasStandaloneTopLevelFlag(args, ["--help", "-h"])) {
+    return undefined;
+  }
+
+  if (command === "setup" || command === "doctor") {
+    const { runDoctor, runSetup } = await import("./setup");
+    return await (command === "setup" ? runSetup : runDoctor)(args, {
+      dependencies,
+      canPrompt,
+      loadPrompts,
+    });
+  }
+
+  if (command === "watch" || command === "fetch") {
+    const { runFetch, runWatch } = await import("./live");
+    return await (command === "watch" ? runWatch : runFetch)(args, {
+      dependencies,
+      logSummary: (summary) =>
+        logJudgeSummary(summary, dependencies.logger, dependencies.isTty),
+      withLanguages: (run) =>
+        withMissingLanguages(run, { dependencies, canPrompt }),
+    });
+  }
+
+  return undefined;
+}
+
+async function withMissingLanguages<Result>(
+  run: () => Promise<Result>,
+  {
+    dependencies,
+    canPrompt,
+    isConfirmed = false,
+    isJson = false,
+  }: {
+    dependencies: CliDependencies;
+    canPrompt: boolean;
+    isConfirmed?: boolean;
+    isJson?: boolean;
+  },
+): Promise<Result> {
+  for (let round = 1; ; round += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      const canInstall = isConfirmed || (canPrompt && !isJson);
+
+      if (
+        !(error instanceof MissingToolError) ||
+        !canInstall ||
+        round > MAX_INSTALL_ROUNDS
+      ) {
+        throw error;
+      }
+
+      const { offerMissingLanguage } = await import("./setup");
+      const isInstalled = await offerMissingLanguage(
+        error.language,
+        isConfirmed,
+        {
+          dependencies: isJson
+            ? { ...dependencies, isTty: false, logger: silentLogger }
+            : dependencies,
+          canPrompt,
+          loadPrompts,
+        },
+      );
+
+      if (!isInstalled) {
+        throw error;
+      }
+    }
+  }
+}
+
+const silentLogger: CliLogger = {
+  log: () => undefined,
+  error: () => undefined,
+};
+
 export async function runCli(
   args: string[],
   dependencies: CliDependencies = defaultCliDependencies,
@@ -1685,6 +1903,16 @@ export async function runCli(
       parsedArgs = initArgs;
     }
 
+    const toolExitCode = await runToolCommand(
+      parsedArgs ?? args,
+      dependencies,
+      canPrompt,
+    );
+
+    if (toolExitCode !== undefined) {
+      return toolExitCode;
+    }
+
     const parsed = parseCliArgs(parsedArgs ?? args);
 
     if (parsed.help) {
@@ -1713,7 +1941,15 @@ export async function runCli(
         stdout: jsonMode ? null : dependencies.stdout,
         stderr: jsonMode ? null : dependencies.stderr,
       };
-      const result = await dependencies.runFile(runRequest);
+      const result = await withMissingLanguages(
+        () => dependencies.runFile(runRequest),
+        {
+          dependencies,
+          canPrompt,
+          isConfirmed: parsed.install,
+          isJson: jsonMode,
+        },
+      );
 
       if (jsonMode) {
         emitJson(logger, result);
@@ -1731,15 +1967,24 @@ export async function runCli(
 
     if (parsed.command === "test") {
       const jsonMode = parsed.json === true;
-      const summary = await dependencies.runJudge({
-        entryFile: parsed.entryFile,
-        cwd: dependencies.cwd(),
-        inputDir: parsed.inputDir,
-        outputDir: parsed.outputDir,
-        timeoutMs: parsed.timeoutMs,
-        jobs: parsed.jobs,
-        useCache: parsed.useCache,
-      });
+      const summary = await withMissingLanguages(
+        () =>
+          dependencies.runJudge({
+            entryFile: parsed.entryFile,
+            cwd: dependencies.cwd(),
+            inputDir: parsed.inputDir,
+            outputDir: parsed.outputDir,
+            timeoutMs: parsed.timeoutMs,
+            jobs: parsed.jobs,
+            useCache: parsed.useCache,
+          }),
+        {
+          dependencies,
+          canPrompt,
+          isConfirmed: parsed.install,
+          isJson: jsonMode,
+        },
+      );
 
       if (jsonMode) {
         emitJson(logger, summary);
@@ -1778,16 +2023,27 @@ export async function runCli(
     }
 
     const jsonMode = parsed.json === true;
-    const summary = await dependencies.runStress({
-      solutionFile: parsed.solutionFile,
-      bruteFile: parsed.bruteFile,
-      generatorFile: parsed.generatorFile,
-      cwd: dependencies.cwd(),
-      iterations: parsed.iterations,
-      timeoutMs: parsed.timeoutMs,
-      jobs: parsed.jobs,
-      useCache: parsed.useCache,
-    });
+    const summary = await withMissingLanguages(
+      () =>
+        dependencies.runStress({
+          solutionFile: parsed.solutionFile,
+          bruteFile: parsed.bruteFile,
+          generatorFile: parsed.generatorFile,
+          recipe: parsed.recipe,
+          findSmallest: parsed.findSmallest,
+          cwd: dependencies.cwd(),
+          iterations: parsed.iterations,
+          timeoutMs: parsed.timeoutMs,
+          jobs: parsed.jobs,
+          useCache: parsed.useCache,
+        }),
+      {
+        dependencies,
+        canPrompt,
+        isConfirmed: parsed.install,
+        isJson: jsonMode,
+      },
+    );
 
     if (jsonMode) {
       emitJson(logger, summary);

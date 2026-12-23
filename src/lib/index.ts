@@ -36,6 +36,15 @@ import {
   type ProcessRunResult,
 } from "./process";
 import { getCompilationSourceFiles, getSignatureSourceFiles } from "./sources";
+import {
+  findOnPath,
+  MissingToolError,
+  resolveTool,
+} from "../toolchains/resolve";
+import { getShimsDirectory } from "../toolchains/home";
+import type { ToolCommand } from "../toolchains/types";
+import { getCppSupport, isPrecompiledHeaderProblem } from "./cpp";
+import { parseRecipe, type Recipe } from "./recipe";
 import type {
   ExvexConfig,
   JudgeCase,
@@ -68,10 +77,14 @@ interface PreparedExecution {
   artifactPath?: string;
   cleanupPath?: string;
   envPathPrepend?: string;
+  env?: Record<string, string>;
 }
 
 type NativeLanguage = "c" | "cpp" | "go" | "rust";
 const DETECTION_BYTES = 8192;
+const RECIPE_EXTENSION = ".gen";
+const SMALLEST_SEARCH_ATTEMPTS = 200;
+const SMALLEST_SEARCH_MS = 3000;
 const MIN_COMPILE_TIMEOUT_MS = 30000;
 const COMPILE_CACHE_VERSION = "compile-v3";
 
@@ -771,12 +784,13 @@ async function prepareNativeExecution({
   if (compileParts.length === 0) {
     throw new Error(`Invalid compile command for ${language}.`);
   }
-  const compileExecutable = await resolveNativeCompilerExecutable({
+  const tool = await resolveNativeTool({
     language,
-    command: compileParts[0],
+    parts: compileParts,
     cwd,
     timeoutMs,
   });
+  const [compileExecutable = "", ...compileFlags] = tool.command;
 
   const compileTimeoutMs = getCompileTimeoutMs(timeoutMs);
   const getArtifactPath = (directory: string) =>
@@ -787,9 +801,7 @@ async function prepareNativeExecution({
     language,
     entryPath,
     compileParts,
-    compileCommand: [compileExecutable.command, ...compileParts.slice(1)].join(
-      " ",
-    ),
+    compileCommand: tool.command.join(" "),
     config,
     cwd,
     useCache,
@@ -804,33 +816,63 @@ async function prepareNativeExecution({
         compileTarget = ".";
       }
 
-      const compileArgs =
-        language === "go"
-          ? [...compileParts.slice(1), "-o", outputPath, compileTarget]
-          : language === "c" || language === "cpp"
-            ? [
-                ...compileParts.slice(1),
-                compileTarget,
-                "-o",
-                outputPath,
-                "-D",
-                "DEBUG",
-                "-D",
-                "CPH",
-              ]
-            : [...compileParts.slice(1), compileTarget, "-o", outputPath];
+      const run = async (compileArgs: string[]) => ({
+        command: [compileExecutable, ...compileArgs],
+        result: await runProcess({
+          command: compileExecutable,
+          args: compileArgs,
+          cwd: compileCwd,
+          timeoutMs: compileTimeoutMs,
+          env: { ...process.env, ...tool.env },
+          envPathPrepend: tool.pathPrepend,
+        }),
+      });
 
       try {
-        return {
-          command: [compileExecutable.command, ...compileArgs],
-          result: await runProcess({
-            command: compileExecutable.command,
-            args: compileArgs,
-            cwd: compileCwd,
-            timeoutMs: compileTimeoutMs,
-            envPathPrepend: compileExecutable.envPathPrepend,
-          }),
-        };
+        if (language === "go") {
+          return await run([...compileFlags, "-o", outputPath, compileTarget]);
+        }
+
+        if (language === "rust") {
+          return await run([
+            ...compileFlags,
+            ...(await getRustLinkerArgs(compileFlags)),
+            compileTarget,
+            "-o",
+            outputPath,
+          ]);
+        }
+
+        const definitions = ["-D", "DEBUG", "-D", "CPH"];
+        const args = [
+          ...compileFlags,
+          compileTarget,
+          "-o",
+          outputPath,
+          ...definitions,
+        ];
+
+        if (language === "c") {
+          return await run(args);
+        }
+
+        const support = await getCppSupport({
+          entryPath,
+          tool: { ...tool, command: getCompilerCommand(tool, compileParts) },
+          compileArgs: [...compileParts.slice(1), ...definitions],
+          cwd,
+        });
+        const compiled = await run([
+          ...args,
+          ...support.args,
+          ...support.precompiledArgs,
+        ]);
+
+        return compiled.result.exitCode !== 0 &&
+          support.precompiledArgs.length > 0 &&
+          isPrecompiledHeaderProblem(compiled.result.stderr)
+          ? await run([...args, ...support.args])
+          : compiled;
       } finally {
         if (language === "go") {
           await discardBuildDirectory(compileCwd);
@@ -844,8 +886,59 @@ async function prepareNativeExecution({
     command: [artifactPath],
     artifactPath,
     cleanupPath,
-    envPathPrepend: compileExecutable.envPathPrepend,
+    envPathPrepend: tool.pathPrepend,
   };
+}
+
+function getCompilerCommand(tool: ToolCommand, compileParts: string[]) {
+  return tool.command.slice(0, tool.command.length - compileParts.length + 1);
+}
+
+async function resolveNativeTool({
+  language,
+  parts,
+  cwd,
+  timeoutMs,
+}: {
+  language: NativeLanguage;
+  parts: string[];
+  cwd: string;
+  timeoutMs: number;
+}): Promise<ToolCommand> {
+  const tool = await resolveTool(language, parts);
+
+  if (tool.command[0] !== parts[0]) {
+    return tool;
+  }
+
+  const { command, envPathPrepend } = await resolveNativeCompilerExecutable({
+    language,
+    command: parts[0]!,
+    cwd,
+    timeoutMs,
+  });
+  return {
+    command: [command, ...parts.slice(1)],
+    pathPrepend: envPathPrepend,
+  };
+}
+
+async function getRustLinkerArgs(compileFlags: string[]) {
+  if (
+    process.platform === "win32" ||
+    compileFlags.some((flag) => flag.includes("linker=")) ||
+    (await findOnPath("cc"))
+  ) {
+    return [];
+  }
+
+  const linker = join(getShimsDirectory(), "gcc");
+
+  if (!(await isFile(linker))) {
+    throw new MissingToolError("rust", "cc");
+  }
+
+  return ["-C", `linker=${linker}`];
 }
 
 async function stageGoSources(entryPath: string) {
@@ -896,6 +989,9 @@ async function prepareKotlinExecution({
     throw new Error("Invalid runtime command for kotlin.");
   }
 
+  const compiler = await resolveTool("kotlin", compileParts);
+  const runtime = await resolveTool("kotlin", runtimeParts);
+  const [compileExecutable = "", ...compileFlags] = compiler.command;
   const compileTimeoutMs = getCompileTimeoutMs(timeoutMs);
   const getArtifactPath = (directory: string) =>
     join(directory, `${basename(entryPath, extname(entryPath))}.jar`);
@@ -905,7 +1001,7 @@ async function prepareKotlinExecution({
     language: "kotlin",
     entryPath,
     compileParts,
-    compileCommand: config.kotlinCompiler,
+    compileCommand: compiler.command.join(" "),
     config,
     cwd,
     useCache,
@@ -921,7 +1017,7 @@ async function prepareKotlinExecution({
           })
         : null;
       const compileArgs = [
-        ...compileParts.slice(1),
+        ...compileFlags,
         ...(compileInput?.stagedSourceFiles ?? sourceFiles),
         "-include-runtime",
         "-d",
@@ -930,9 +1026,11 @@ async function prepareKotlinExecution({
 
       try {
         return {
-          command: [compileParts[0]!, ...compileArgs],
+          command: [compileExecutable, ...compileArgs],
           result: await runProcess({
-            command: compileParts[0]!,
+            command: compileExecutable,
+            env: { ...process.env, ...compiler.env },
+            envPathPrepend: compiler.pathPrepend,
             args: compileArgs,
             cwd: compileInput?.stagedSourceDir ?? cwd,
             timeoutMs: compileTimeoutMs,
@@ -951,7 +1049,9 @@ async function prepareKotlinExecution({
   const artifactPath = getArtifactPath(directory);
 
   return {
-    command: [...runtimeParts, "-jar", artifactPath],
+    env: runtime.env,
+    envPathPrepend: runtime.pathPrepend,
+    command: [...runtime.command, "-jar", artifactPath],
     artifactPath,
     cleanupPath,
   };
@@ -981,6 +1081,9 @@ async function prepareJavaExecution({
     throw new Error("Invalid runtime command for java.");
   }
 
+  const compiler = await resolveTool("java", compileParts);
+  const runtime = await resolveTool("java", runtimeParts);
+  const [compileExecutable = "", ...compileFlags] = compiler.command;
   const compileTimeoutMs = getCompileTimeoutMs(timeoutMs);
   const sourceContent = await readFile(entryPath, "utf8");
   const packageName =
@@ -999,7 +1102,7 @@ async function prepareJavaExecution({
     language: "java",
     entryPath,
     compileParts,
-    compileCommand: config.javaCompiler,
+    compileCommand: compiler.command.join(" "),
     config,
     cwd,
     useCache,
@@ -1018,7 +1121,7 @@ async function prepareJavaExecution({
           })
         : null;
       const compileArgs = [
-        ...compileParts.slice(1),
+        ...compileFlags,
         "-d",
         buildDirectory,
         ...(compileInput?.stagedSourceFiles ?? sourceFiles),
@@ -1026,9 +1129,11 @@ async function prepareJavaExecution({
 
       try {
         return {
-          command: [compileParts[0]!, ...compileArgs],
+          command: [compileExecutable, ...compileArgs],
           result: await runProcess({
-            command: compileParts[0]!,
+            command: compileExecutable,
+            env: { ...process.env, ...compiler.env },
+            envPathPrepend: compiler.pathPrepend,
             args: compileArgs,
             cwd: compileInput?.stagedSourceDir ?? cwd,
             timeoutMs: compileTimeoutMs,
@@ -1046,7 +1151,9 @@ async function prepareJavaExecution({
   });
 
   return {
-    command: [...runtimeParts, "-cp", directory, runtimeMainClass],
+    env: runtime.env,
+    envPathPrepend: runtime.pathPrepend,
+    command: [...runtime.command, "-cp", directory, runtimeMainClass],
     artifactPath: directory,
     cleanupPath,
   };
@@ -1067,51 +1174,23 @@ async function prepareExecution({
   timeoutMs: number;
   useCache: boolean;
 }): Promise<PreparedExecution> {
-  if (language === "javascript") {
-    const runtimeParts = splitCommand(config.javascript);
+  if (
+    language === "javascript" ||
+    language === "python" ||
+    language === "php" ||
+    language === "ruby"
+  ) {
+    const runtimeParts = splitCommand(config[language]);
 
     if (runtimeParts.length === 0) {
-      throw new Error("Invalid runtime command for javascript.");
+      throw new Error(`Invalid runtime command for ${language}.`);
     }
 
+    const runtime = await resolveTool(language, runtimeParts);
     return {
-      command: [...runtimeParts, entryPath],
-    };
-  }
-
-  if (language === "python") {
-    const runtimeParts = splitCommand(config.python);
-
-    if (runtimeParts.length === 0) {
-      throw new Error("Invalid runtime command for python.");
-    }
-
-    return {
-      command: [...runtimeParts, entryPath],
-    };
-  }
-
-  if (language === "php") {
-    const runtimeParts = splitCommand(config.php);
-
-    if (runtimeParts.length === 0) {
-      throw new Error("Invalid runtime command for php.");
-    }
-
-    return {
-      command: [...runtimeParts, entryPath],
-    };
-  }
-
-  if (language === "ruby") {
-    const runtimeParts = splitCommand(config.ruby);
-
-    if (runtimeParts.length === 0) {
-      throw new Error("Invalid runtime command for ruby.");
-    }
-
-    return {
-      command: [...runtimeParts, entryPath],
+      command: [...runtime.command, entryPath],
+      env: runtime.env,
+      envPathPrepend: runtime.pathPrepend,
     };
   }
 
@@ -1330,7 +1409,7 @@ async function runPreparedProgram(
     args: execution.command.slice(1),
     cwd,
     timeoutMs,
-    env: getRuntimeEnvironment(),
+    env: { ...getRuntimeEnvironment(), ...execution.env },
     envPathPrepend: execution.envPathPrepend,
     inputText,
     inputStream: inputText === undefined ? stdin : null,
@@ -1670,6 +1749,7 @@ export async function runJudge({
   timeoutMs,
   useCache = true,
   jobs = getDefaultJobs(),
+  abortSignal,
 }: {
   entryFile?: string;
   cwd?: string;
@@ -1678,6 +1758,7 @@ export async function runJudge({
   timeoutMs?: number;
   useCache?: boolean;
   jobs?: number;
+  abortSignal?: AbortSignal;
 }): Promise<JudgeSummary> {
   ensurePositiveInteger(jobs, "jobs");
   const workingDirectory = resolve(cwd ?? process.cwd());
@@ -1753,12 +1834,12 @@ export async function runJudge({
     }: JudgeCase): Promise<JudgeCaseResult> =>
       judgeResult(
         { name, inputPath, outputPath, inputText, outputText },
-        await program.run({ inputText: inputText ?? "" }),
+        await program.run({ inputText: inputText ?? "", abortSignal }),
       );
 
     results = await mapInParallel(cases, jobs, judge);
 
-    if (jobs > 1 && results.length > 1) {
+    if (jobs > 1 && results.length > 1 && !abortSignal?.aborted) {
       await confirmFailures(results, judge);
     }
   } finally {
@@ -1832,16 +1913,48 @@ interface ComparedRuns {
   bruteResult: RunResult;
 }
 
-interface StressRound {
+interface GeneratedInput {
+  inputText: string;
+  generatorResult?: RunResult;
+}
+
+interface FailedRound extends GeneratedInput {
+  runs: ComparedRuns;
+  failure: StressFailure;
+}
+
+interface StressRound extends GeneratedInput {
   iteration: number;
-  generatorResult: RunResult;
   comparison?: Promise<ComparedRuns>;
   abortController?: AbortController;
 }
 
 type StressFailure = Pick<StressArtifactMetadata, "failureReason" | "message">;
 
-function describeGeneratorFailure(result: RunResult): StressFailure | null {
+async function loadRecipe(
+  { recipe, generatorFile }: StressRequest,
+  cwd: string,
+): Promise<Recipe | null> {
+  if (recipe !== undefined && !recipe.endsWith(RECIPE_EXTENSION)) {
+    return parseRecipe(recipe);
+  }
+
+  const file = recipe ?? generatorFile;
+
+  if (!file?.endsWith(RECIPE_EXTENSION)) {
+    return null;
+  }
+
+  const path = resolveFrom(cwd, file);
+  await ensureFileExists(path, "Input recipe");
+  return parseRecipe(await readFile(path, "utf8"));
+}
+
+function describeGeneratorFailure(result?: RunResult): StressFailure | null {
+  if (!result) {
+    return null;
+  }
+
   if (result.timedOut) {
     return {
       failureReason: "timeout",
@@ -1919,10 +2032,10 @@ export async function runStress(
     request.solutionFile,
   );
   const brute = await resolveEntryFileWithLanguage(cwd, request.bruteFile);
-  const generator = await resolveEntryFileWithLanguage(
-    cwd,
-    request.generatorFile,
-  );
+  const recipe = await loadRecipe(request, cwd);
+  const generator = recipe
+    ? null
+    : await resolveEntryFileWithLanguage(cwd, request.generatorFile);
   const jobs = request.jobs ?? getDefaultJobs();
   ensurePositiveInteger(jobs, "jobs");
   const settings = { config, cwd, timeoutMs, useCache };
@@ -1931,6 +2044,8 @@ export async function runStress(
     failureReason,
     iteration,
     message,
+    inputText,
+    comparedFailures,
     generatorResult,
     solutionResult,
     bruteResult,
@@ -1938,13 +2053,15 @@ export async function runStress(
     failureReason: StressArtifactMetadata["failureReason"];
     iteration: number;
     message: string;
-    generatorResult: RunResult;
+    inputText: string;
+    comparedFailures?: number;
+    generatorResult?: RunResult;
     solutionResult?: RunResult;
     bruteResult?: RunResult;
   }): Promise<StressSummary> => {
     const artifacts = await writeStressArtifacts({
       cwd,
-      inputText: generatorResult.stdout,
+      inputText,
       solutionOutput: solutionResult?.stdout ?? "",
       bruteOutput: bruteResult?.stdout ?? "",
       artifactMode: config.stressArtifactMode,
@@ -1957,25 +2074,89 @@ export async function runStress(
       success: false,
       failureReason,
       failingIteration: iteration,
+      failingInput: inputText,
+      ...(comparedFailures === undefined ? {} : { comparedFailures }),
       message,
       artifactDir: artifacts.artifactDir,
       artifactMetadataPath: artifacts.artifactMetadataPath,
-      generatorResult,
+      ...(generatorResult ? { generatorResult } : {}),
       ...(solutionResult ? { solutionResult } : {}),
       ...(bruteResult ? { bruteResult } : {}),
     };
   };
 
   const programs = await openPrograms(
-    [generator, solution, brute],
+    [solution, brute, ...(generator ? [generator] : [])],
     settings,
     jobs,
   );
-  const [generatorProgram, solutionProgram, bruteProgram] = programs as [
+  const [solutionProgram, bruteProgram, generatorProgram] = programs as [
     Program,
     Program,
-    Program,
+    Program | undefined,
   ];
+
+  const generate = async (
+    size: number,
+    abortSignal?: AbortSignal,
+  ): Promise<GeneratedInput> => {
+    if (recipe) {
+      return { inputText: recipe.write({ size }) };
+    }
+
+    const generatorResult = await generatorProgram!.run({ abortSignal });
+    return { inputText: generatorResult.stdout, generatorResult };
+  };
+
+  const getSize = (iteration: number) =>
+    recipe ? Math.min(1, iteration / Math.max(1, iterations / 2)) : 1;
+
+  const findSmallerFailure = async (
+    first: FailedRound,
+  ): Promise<FailedRound & { comparedFailures: number }> => {
+    const deadline = performance.now() + SMALLEST_SEARCH_MS;
+    let best = first;
+    let comparedFailures = 1;
+
+    for (
+      let attempt = 0;
+      attempt < SMALLEST_SEARCH_ATTEMPTS && performance.now() < deadline;
+      attempt += jobs
+    ) {
+      const size = (0.3 * (attempt + 1)) / SMALLEST_SEARCH_ATTEMPTS;
+      const inputs: GeneratedInput[] = [];
+
+      for (let index = 0; index < jobs; index += 1) {
+        const input = await generate(size);
+        const isUsable =
+          !input.generatorResult ||
+          !describeGeneratorFailure(input.generatorResult);
+
+        if (isUsable && input.inputText.length < best.inputText.length) {
+          inputs.push(input);
+        }
+      }
+
+      const compared = await mapInParallel(inputs, jobs, async (input) => {
+        const runs = await compare(input.inputText);
+        return { ...input, runs, failure: describeStressFailure(runs) };
+      });
+
+      for (const { failure, ...round } of compared) {
+        if (failure?.failureReason !== first.failure.failureReason) {
+          continue;
+        }
+
+        comparedFailures += 1;
+
+        if (round.inputText.length < best.inputText.length) {
+          best = { ...round, failure };
+        }
+      }
+    }
+
+    return { ...best, comparedFailures };
+  };
 
   const compare = async (
     inputText: string,
@@ -2006,10 +2187,7 @@ export async function runStress(
 
   const startComparing = (round: StressRound) => {
     round.abortController = new AbortController();
-    round.comparison = compare(
-      round.generatorResult.stdout,
-      round.abortController.signal,
-    );
+    round.comparison = compare(round.inputText, round.abortController.signal);
     round.comparison.catch(() => undefined);
     return round.comparison;
   };
@@ -2026,13 +2204,13 @@ export async function runStress(
   const generateRound = async () => {
     const iteration = generatedCount + 1;
     generatedCount = iteration;
-    const generatorResult = await generatorProgram.run({
-      abortSignal: generatorAbort.signal,
-    });
-    const round: StressRound = { iteration, generatorResult };
+    const round: StressRound = {
+      iteration,
+      ...(await generate(getSize(iteration), generatorAbort.signal)),
+    };
     rounds.push(round);
 
-    if (describeGeneratorFailure(generatorResult)) {
+    if (describeGeneratorFailure(round.generatorResult)) {
       hasGeneratorStopped = true;
     } else if (currentJobs > 1) {
       startComparing(round);
@@ -2096,17 +2274,22 @@ export async function runStress(
       const { iteration } = round;
       let generatorFailure = describeGeneratorFailure(round.generatorResult);
 
-      if (round.generatorResult.timedOut && currentJobs > 1) {
-        round.generatorResult = await generatorProgram.run({});
+      if (round.generatorResult?.timedOut && currentJobs > 1) {
+        Object.assign(round, await generate(getSize(iteration)));
         generatorFailure = describeGeneratorFailure(round.generatorResult);
         currentJobs = 1;
         hasGeneratorStopped = false;
       }
 
-      const { generatorResult } = round;
+      const { generatorResult, inputText } = round;
 
       if (generatorFailure) {
-        return await fail({ ...generatorFailure, iteration, generatorResult });
+        return await fail({
+          ...generatorFailure,
+          iteration,
+          inputText,
+          generatorResult,
+        });
       }
 
       let runs = await (round.comparison ?? startComparing(round));
@@ -2115,12 +2298,41 @@ export async function runStress(
       if (failure && currentJobs > 1) {
         currentJobs = 1;
         await stopComparing();
-        runs = await compare(generatorResult.stdout);
+        runs = await compare(inputText);
         failure = describeStressFailure(runs);
       }
 
       if (failure) {
-        return await fail({ ...failure, iteration, generatorResult, ...runs });
+        const failed: FailedRound = {
+          inputText,
+          generatorResult,
+          runs,
+          failure,
+        };
+
+        if (!(request.findSmallest ?? recipe !== null)) {
+          return await fail({
+            ...failure,
+            iteration,
+            inputText,
+            generatorResult,
+            ...runs,
+          });
+        }
+
+        currentJobs = 1;
+        generatorAbort.abort();
+        await generating;
+        await stopComparing();
+        const smallest = await findSmallerFailure(failed);
+        return await fail({
+          ...smallest.failure,
+          iteration,
+          inputText: smallest.inputText,
+          comparedFailures: smallest.comparedFailures,
+          generatorResult: smallest.generatorResult,
+          ...smallest.runs,
+        });
       }
     }
 

@@ -1320,7 +1320,7 @@ describe("runCli", () => {
       "exvex init [language] [path] [--preset=run|test|stress] [--contest] [--vscode] [--gitignore] [--yes] [--force] [--json]",
     );
     expect(helpText).toContain(
-      "--json           Print machine-readable JSON summaries for run, test, stress, or init mode",
+      "--json           Print machine-readable JSON summaries for run, test, stress, init, setup, or doctor",
     );
   });
 

@@ -20,7 +20,7 @@ bun run test:build
 bun run test:pack
 ```
 
-Tests for a language are skipped when its compiler is not installed.
+Tests for a language are skipped when its compiler is not installed. To test real installs, run `bun run test:toolchains`, or name a language, such as `bun run test:toolchains go`. It downloads several hundred megabytes into a temporary folder.
 
 ## Where things are
 
@@ -31,6 +31,8 @@ Tests for a language are skipped when its compiler is not installed.
 | `src/lib/index.ts`    | Compiling, judging and stress testing                     |
 | `src/lib/process.ts`  | Starting programs, time limits, output limits and cleanup |
 | `src/lib/parallel.ts` | Running several programs at once                          |
+| `src/lib/recipe.ts`   | The input descriptions for `--gen`                        |
+| `src/toolchains`      | Finding, downloading and removing languages               |
 | `src/lib/sources.ts`  | Which files belong to a program                           |
 | `src/lib/cache.ts`    | Saving and removing cached builds                         |
 | `assets`              | The logo and the README images                            |
