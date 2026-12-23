@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { runFile } from "../src/lib";
 import {
   getMissingToolchains,
@@ -45,7 +45,11 @@ const workspace = await mkdtemp(join(tmpdir(), "exvex-toolchains-"));
 const systemDirectories =
   process.platform === "win32"
     ? [join(process.env.SystemRoot ?? "C:/Windows", "System32")]
-    : ["/bin"];
+    : [];
+const systemPath = process.env.PATH;
+const barePath = [dirname(process.execPath), ...systemDirectories].join(
+  delimiter,
+);
 
 try {
   process.env.EXVEX_HOME ??= join(workspace, "home");
@@ -53,9 +57,11 @@ try {
   for (const language of languages) {
     const program = PROGRAMS[language];
     assert.ok(program, `There is no test program for ${language}.`);
-    const systemPath = process.env.PATH;
+    process.env.PATH = barePath;
+    const missing = await getMissingToolchains(language);
+    process.env.PATH = systemPath;
 
-    for (const id of await getMissingToolchains(language)) {
+    for (const id of missing) {
       const { version } = await installToolchain(id);
       process.stdout.write(`Installed ${id} ${version}\n`);
     }
@@ -65,9 +71,7 @@ try {
     const cwd = join(workspace, language);
     await mkdir(cwd);
     await writeFile(join(cwd, name), source);
-    process.env.PATH = [dirname(process.execPath), ...systemDirectories].join(
-      process.platform === "win32" ? ";" : ":",
-    );
+    process.env.PATH = barePath;
     const result = await runFile({
       cwd,
       entryFile: name,

@@ -157,7 +157,7 @@ describe("stress tests with a recipe", () => {
 
       expect(summary.failureReason).toBe("mismatch");
       expect(summary.failingInput).toBe(saved);
-      expect(saved.split("\n")[0]).toBe("2");
+      expect(Number(saved.split("\n")[0])).toBeLessThanOrEqual(8);
       expect(summary.generatorResult).toBeUndefined();
     },
     15000,

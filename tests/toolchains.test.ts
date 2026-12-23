@@ -103,7 +103,7 @@ beforeEach(async () => {
   vi.stubEnv("USERPROFILE", home);
   vi.stubEnv("ZDOTDIR", "");
   vi.stubEnv("EXVEX_HOME", join(home, "exvex"));
-  vi.stubEnv("PATH", process.platform === "win32" ? "C:\\nothing" : "/bin");
+  vi.stubEnv("PATH", join(home, "nothing"));
 });
 
 afterEach(async () => {
